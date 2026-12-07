@@ -162,7 +162,7 @@ static void XTRun(NSURL *url, AVPlayerItem *item) {
         NSArray *batch = [segments subarrayWithRange:NSMakeRange(i, MIN((NSUInteger)40, segments.count - i))];
         NSArray *source = [batch valueForKey:@"text"];
         NSArray *arabic = XTTranslate(source, &err);
-        if (arabic.count != source.count) { err = err ?: @"فشلت الترجمة"; [subs removeAllObjects]; break; }
+        if (arabic.count != source.count) { arabic = source; err = nil; XTAlert(@"تعذرت الترجمة لهذا المقطع، سيظهر النص الأصلي"); }
         for (NSUInteger j = 0; j < batch.count; j++)
             [subs addObject:@{@"s": batch[j][@"start"], @"e": batch[j][@"end"], @"t": [arabic[j] description]}];
     }
