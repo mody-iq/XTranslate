@@ -157,12 +157,13 @@ static void XTRun(NSURL *url, AVPlayerItem *item) {
         segments = XTTranscribe(media, &err);
     }
     NSMutableArray *subs = [NSMutableArray array];
+    BOOL failed = NO;
     XTStatus(@"ترجمة");
     for (NSUInteger i = 0; i < segments.count; i += 40) {
         NSArray *batch = [segments subarrayWithRange:NSMakeRange(i, MIN((NSUInteger)40, segments.count - i))];
         NSArray *source = [batch valueForKey:@"text"];
         NSArray *arabic = XTTranslate(source, &err);
-        if (arabic.count != source.count) { arabic = source; err = nil; XTAlert(@"تعذرت الترجمة لهذا المقطع، سيظهر النص الأصلي"); }
+        if (arabic.count != source.count) { arabic = source; failed = YES; }
         for (NSUInteger j = 0; j < batch.count; j++)
             [subs addObject:@{@"s": batch[j][@"start"], @"e": batch[j][@"end"], @"t": [arabic[j] description]}];
     }
@@ -172,6 +173,7 @@ static void XTRun(NSURL *url, AVPlayerItem *item) {
         gBusy = NO;
         XTStatus(@"ترجم");
         if (!subs.count) XTAlert(err ?: @"لا يوجد كلام أو الملف كبير");
+        else if (failed) XTAlert(@"تعذرت ترجمة بعض المقاطع، سيظهر النص الأصلي");
     });
 }
 
@@ -230,7 +232,10 @@ static void XTRun(NSURL *url, AVPlayerItem *item) {
     }
     gLabel.text = line;
     gLabel.hidden = !line;
-    gLabel.frame = CGRectMake(20, w.bounds.size.height - 230, w.bounds.size.width - 40, 90);
+    CGSize fit = [gLabel sizeThatFits:CGSizeMake(w.bounds.size.width - 60, CGFLOAT_MAX)];
+    CGFloat width = fit.width + 14;
+    CGFloat height = fit.height + 8;
+    gLabel.frame = CGRectMake((w.bounds.size.width - width) / 2, w.bounds.size.height - height - 110, width, height);
 }
 - (void)start {
     if (gButton) return;
@@ -246,8 +251,11 @@ static void XTRun(NSURL *url, AVPlayerItem *item) {
     gLabel.numberOfLines = 0;
     gLabel.textAlignment = NSTextAlignmentCenter;
     gLabel.textColor = UIColor.whiteColor;
-    gLabel.backgroundColor = [UIColor colorWithWhite:0 alpha:0.65];
-    gLabel.font = [UIFont boldSystemFontOfSize:18];
+    gLabel.backgroundColor = [UIColor colorWithWhite:0 alpha:0.55];
+    gLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
+    gLabel.layer.cornerRadius = 8;
+    gLabel.layer.masksToBounds = YES;
+    gLabel.userInteractionEnabled = NO;
     gLabel.hidden = YES;
     [NSTimer scheduledTimerWithTimeInterval:0.3 target:self selector:@selector(tick) userInfo:nil repeats:YES];
 }
