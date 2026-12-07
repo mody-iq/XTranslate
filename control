@@ -1,0 +1,9 @@
+Package: com.mody.xtranslate
+Name: XTranslate
+Version: 0.0.1
+Architecture: iphoneos-arm64e
+Description: Arabic subtitles for videos in the X app
+Maintainer: mody
+Author: mody
+Section: Tweaks
+Depends: mobilesubstrate, firmware (>= 16.0)
