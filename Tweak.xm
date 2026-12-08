@@ -1796,8 +1796,169 @@ static NSString *XTFetchText(NSURL *url,
     return text;
 }
 
+static NSData *XTDownloadData(NSURL *url,
+                              BOOL (^isCancelled)(void),
+                              NSError **error) {
+    if (!url) return nil;
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
+    request.HTTPMethod = @"GET";
+    request.timeoutInterval = 30.0;
+    [request setValue:@"Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148"
+    forHTTPHeaderField:@"User-Agent"];
+    [request setValue:@"*/*" forHTTPHeaderField:@"Accept"];
+    NSArray<NSHTTPCookie *> *cookies = [NSHTTPCookieStorage.sharedHTTPCookieStorage cookiesForURL:url];
+    if (cookies.count) {
+        NSDictionary<NSString *, NSString *> *headers = [NSHTTPCookie requestHeaderFieldsWithCookies:cookies];
+        for (NSString *key in headers) [request setValue:headers[key] forHTTPHeaderField:key];
+    }
+
+    __block NSData *data = nil;
+    __block NSURLResponse *response = nil;
+    __block NSError *transportError = nil;
+    dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
+    NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithRequest:request
+        completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+        data = d;
+        response = r;
+        transportError = e;
+        dispatch_semaphore_signal(semaphore);
+    }];
+    [task resume];
+
+    CFAbsoluteTime startedAt = CFAbsoluteTimeGetCurrent();
+    while (YES) {
+        if (isCancelled && isCancelled()) {
+            [task cancel];
+            if (error) *error = XTError(@"تم الإلغاء.");
+            return nil;
+        }
+        long result = dispatch_semaphore_wait(semaphore,
+            dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)));
+        if (result == 0) break;
+        if (CFAbsoluteTimeGetCurrent() - startedAt > 30.0) {
+            [task cancel];
+            if (error) *error = XTError(@"انتهت مهلة تنزيل مقطع الصوت.");
+            return nil;
+        }
+    }
+    if (transportError) {
+        if (error) *error = transportError;
+        return nil;
+    }
+    if ([response isKindOfClass:NSHTTPURLResponse.class]) {
+        NSInteger code = ((NSHTTPURLResponse *)response).statusCode;
+        if (code >= 300) {
+            if (error) *error = XTError([NSString stringWithFormat:@"HTTP %ld لمقطع الصوت.", (long)code]);
+            return nil;
+        }
+    }
+    if (!data.length) {
+        if (error) *error = XTError(@"مقطع صوت فارغ.");
+        return nil;
+    }
+    return data;
+}
+
+static BOOL XTParseAudioPlaylist(NSString *playlist,
+                                 NSURL *baseURL,
+                                 NSURL **initURL,
+                                 NSArray<NSURL *> **segmentURLs,
+                                 NSError **error) {
+    if (!playlist.length) {
+        if (error) *error = XTError(@"قائمة الصوت فارغة.");
+        return NO;
+    }
+    if ([playlist containsString:@"#EXT-X-KEY:"] && ![playlist containsString:@"METHOD=NONE"]) {
+        if (error) *error = XTError(@"قائمة الصوت مشفرة (AES) ولا يمكن تنزيلها مباشرة.");
+        return NO;
+    }
+    if ([playlist containsString:@"#EXT-X-BYTERANGE"]) {
+        if (error) *error = XTError(@"قائمة الصوت تستخدم BYTERANGE وغير مدعومة.");
+        return NO;
+    }
+    NSURL *mapURL = nil;
+    NSMutableArray<NSURL *> *segments = [NSMutableArray array];
+    for (NSString *rawLine in [playlist componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
+        NSString *line = [rawLine stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+        if (!line.length) continue;
+        if ([line hasPrefix:@"#EXT-X-MAP:"]) {
+            NSString *uri = XTAttributeValue(line, @"URI");
+            if (uri.length) mapURL = [NSURL URLWithString:uri relativeToURL:baseURL].absoluteURL;
+            continue;
+        }
+        if ([line hasPrefix:@"#"]) continue;
+        NSURL *url = [NSURL URLWithString:line relativeToURL:baseURL].absoluteURL;
+        if (url) [segments addObject:url];
+    }
+    if (!mapURL) {
+        if (error) *error = XTError(@"قائمة الصوت ليست fMP4؛ لا يمكن دمجها محلياً.");
+        return NO;
+    }
+    if (!segments.count) {
+        if (error) *error = XTError(@"قائمة الصوت لا تحتوي على مقاطع.");
+        return NO;
+    }
+    if (initURL) *initURL = mapURL;
+    if (segmentURLs) *segmentURLs = segments;
+    return YES;
+}
+
+static NSString *XTDownloadHLSAudio(NSURL *playlistURL,
+                                    NSString *directory,
+                                    BOOL (^isCancelled)(void),
+                                    NSError **error) {
+    NSError *fetchError = nil;
+    NSString *playlist = XTFetchText(playlistURL, nil, isCancelled, &fetchError);
+    if (!playlist.length) {
+        if (error) *error = fetchError ?: XTError(@"تعذر تحميل قائمة الصوت.");
+        return nil;
+    }
+    NSURL *initURL = nil;
+    NSArray<NSURL *> *segments = nil;
+    NSError *parseError = nil;
+    if (!XTParseAudioPlaylist(playlist, playlistURL, &initURL, &segments, &parseError)) {
+        if (error) *error = parseError;
+        return nil;
+    }
+    XTLog(@"downloading HLS audio: %lu segments", (unsigned long)segments.count);
+    NSMutableData *output = [NSMutableData data];
+    NSError *downloadError = nil;
+    NSData *initData = XTDownloadData(initURL, isCancelled, &downloadError);
+    if (!initData) {
+        if (error) *error = downloadError;
+        return nil;
+    }
+    [output appendData:initData];
+    for (NSUInteger i = 0; i < segments.count; i++) {
+        if (isCancelled && isCancelled()) {
+            if (error) *error = XTError(@"تم الإلغاء.");
+            return nil;
+        }
+        NSData *segment = XTDownloadData(segments[i], isCancelled, &downloadError);
+        if (!segment) {
+            if (error) *error = downloadError;
+            return nil;
+        }
+        [output appendData:segment];
+        if (i % 10 == 0 || i + 1 == segments.count) {
+            XTStatus([NSString stringWithFormat:@"تنزيل الصوت %d%%",
+                      (int)(((i + 1) * 100) / segments.count)]);
+        }
+    }
+    NSString *path = [directory stringByAppendingPathComponent:@"hls-audio.mp4"];
+    [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+    NSError *writeError = nil;
+    if (![output writeToFile:path options:NSDataWritingAtomic error:&writeError]) {
+        if (error) *error = writeError ?: XTError(@"تعذر حفظ الصوت المنزّل.");
+        return nil;
+    }
+    XTLog(@"downloaded HLS audio: %lu bytes -> %@", (unsigned long)output.length, path);
+    return path;
+}
+
 static AVAsset *XTResolveAudioAsset(AVAsset *asset,
                                     AVPlayerItem *item,
+                                    NSString *directory,
                                     BOOL (^isCancelled)(void),
                                     NSError **error) {
     if (![asset isKindOfClass:AVURLAsset.class]) {
@@ -1815,6 +1976,7 @@ static AVAsset *XTResolveAudioAsset(AVAsset *asset,
     }
 
     NSError *lastError = nil;
+    NSError *audioRenditionError = nil;
     XTLog(@"audio resolve candidates: %lu", (unsigned long)candidates.count);
     for (NSURL *candidate in candidates) XTLog(@"  candidate: %@", candidate.absoluteString);
     for (NSURL *candidate in candidates) {
@@ -1901,6 +2063,23 @@ static AVAsset *XTResolveAudioAsset(AVAsset *asset,
         }
         XTLog(@"resolved audio playlist: %@", audioURL.absoluteString);
 
+        NSError *audioDownloadError = nil;
+        NSString *localAudioPath = XTDownloadHLSAudio(audioURL, directory, isCancelled, &audioDownloadError);
+        if (localAudioPath) {
+            AVURLAsset *localAudio = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:localAudioPath] options:nil];
+            NSError *localAudioError = nil;
+            if (XTLoadAssetKeys(localAudio, @[@"tracks", @"duration"], isCancelled, &localAudioError)
+                && [localAudio tracksWithMediaType:AVMediaTypeAudio].count) {
+                XTLog(@"using locally downloaded HLS audio");
+                return localAudio;
+            }
+            audioDownloadError = localAudioError ?: XTError(@"تعذر تحميل الصوت المنزّل.");
+        }
+        if (audioDownloadError) {
+            XTLog(@"local audio download failed: %@", audioDownloadError.localizedDescription);
+            if (!audioRenditionError) audioRenditionError = audioDownloadError;
+        }
+
         NSMutableDictionary *options = [@{
             AVURLAssetPreferPreciseDurationAndTimingKey: @YES
         } mutableCopy];
@@ -1913,6 +2092,7 @@ static AVAsset *XTResolveAudioAsset(AVAsset *asset,
         NSError *loadError = nil;
         if (!XTLoadAssetKeys(audioAsset, @[@"tracks", @"duration"], isCancelled, &loadError)) {
             XTLog(@"audio playlist load failed: %@", loadError.localizedDescription);
+            if (!audioRenditionError) audioRenditionError = loadError;
             lastError = loadError;
             continue;
         }
@@ -1920,10 +2100,11 @@ static AVAsset *XTResolveAudioAsset(AVAsset *asset,
         XTLog(@"audio playlist tracks=%lu duration=%.2f",
               (unsigned long)audioTracks, CMTimeGetSeconds(audioAsset.duration));
         if (audioTracks) return audioAsset;
+        if (!audioRenditionError) audioRenditionError = XTError(@"قائمة الصوت لا تحتوي على مسار صوتي.");
         lastError = XTError(@"قائمة الصوت لا تحتوي على مسار صوتي.");
     }
 
-    if (error) *error = lastError ?: XTError(@"لم أجد مساراً صوتياً لهذا الفيديو. قد يكون صامتاً أو محمياً.");
+    if (error) *error = audioRenditionError ?: lastError ?: XTError(@"لم أجد مساراً صوتياً لهذا الفيديو. قد يكون صامتاً أو محمياً.");
     return nil;
 }
 
@@ -2086,7 +2267,7 @@ static void XTProcessAsset(AVAsset *asset,
                 XTStatus(@"بحث عن الصوت...");
             }
         });
-        resolvedAudioAsset = XTResolveAudioAsset(asset, item, isCancelled, &audioResolveError);
+        resolvedAudioAsset = XTResolveAudioAsset(asset, item, tempDirectory, isCancelled, &audioResolveError);
         if (resolvedAudioAsset) extractionAsset = resolvedAudioAsset;
     }
 
@@ -2115,7 +2296,7 @@ static void XTProcessAsset(AVAsset *asset,
               error.localizedDescription);
         XTStatus(@"بحث عن الصوت...");
         NSError *fallbackResolveError = nil;
-        resolvedAudioAsset = XTResolveAudioAsset(asset, item, isCancelled, &fallbackResolveError);
+        resolvedAudioAsset = XTResolveAudioAsset(asset, item, tempDirectory, isCancelled, &fallbackResolveError);
         if (resolvedAudioAsset) {
             extractionAsset = resolvedAudioAsset;
             hls = hls || XTIsHLSAsset(resolvedAudioAsset);
