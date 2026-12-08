@@ -1683,7 +1683,6 @@ static NSString *XTFetchText(NSURL *url,
     request.timeoutInterval = 15.0;
     [request setValue:@"Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148"
     forHTTPHeaderField:@"User-Agent"];
-    [request setValue:@"https://x.com/" forHTTPHeaderField:@"Referer"];
     NSArray<NSHTTPCookie *> *cookies = [NSHTTPCookieStorage.sharedHTTPCookieStorage cookiesForURL:url];
     if (cookies.count) {
         NSDictionary<NSString *, NSString *> *headers = [NSHTTPCookie requestHeaderFieldsWithCookies:cookies];
