@@ -7,6 +7,6 @@ include $(THEOS)/makefiles/common.mk
 TWEAK_NAME = XTranslate
 XTranslate_FILES = Tweak.xm
 XTranslate_CFLAGS = -fobjc-arc -Wno-deprecated-declarations
-XTranslate_FRAMEWORKS = UIKit AVFoundation CoreMedia QuartzCore
+XTranslate_FRAMEWORKS = UIKit AVFoundation CoreMedia QuartzCore Security AudioToolbox
 
 include $(THEOS_MAKE_PATH)/tweak.mk

@@ -10,6 +10,7 @@ jobs:
           brew install ldid make
           git clone --recursive https://github.com/roothide/theos.git "$HOME/theos"
           git clone --depth 1 https://github.com/theos/sdks.git /tmp/sdks
+          mkdir -p "$HOME/theos/sdks"
           cp -R /tmp/sdks/*.sdk "$HOME/theos/sdks/"
       - name: Build
         run: |

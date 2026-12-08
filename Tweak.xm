@@ -1,268 +1,1948 @@
 #import <UIKit/UIKit.h>
 #import <AVFoundation/AVFoundation.h>
+#import <CoreMedia/CoreMedia.h>
+#import <AudioToolbox/AudioToolbox.h>
+#import <Security/Security.h>
+#import <CommonCrypto/CommonDigest.h>
 
-static UIButton *gButton;
-static UILabel *gLabel;
-static NSArray *gSubs;
-static __weak AVPlayerItem *gItem;
-static BOOL gBusy;
+#include <atomic>
+#include <math.h>
+#include <stdlib.h>
 
-static UIWindow *XTWindow(void) {
-    for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
-        if (![s isKindOfClass:UIWindowScene.class]) continue;
-        for (UIWindow *w in ((UIWindowScene *)s).windows)
-            if (w.isKeyWindow) return w;
-    }
-    return nil;
+#define XTLog(fmt, ...) NSLog(@"[XTranslate] " fmt, ##__VA_ARGS__)
+
+typedef NS_ENUM(NSInteger, XTState) {
+    XTStateIdle = 0,
+    XTStatePreparing,
+    XTStateExtracting,
+    XTStateTranscribing,
+    XTStateTranslating
+};
+
+static NSString *const XTKeychainService = @"com.mody.xtranslate";
+static NSString *const XTKeychainAccount = @"groq";
+static NSString *const XTLegacyKeyDefaults = @"XTGroqKey";
+static NSString *const XTFallbackKeyDefaults = @"XTGroqKeyFallback";
+static NSString *const XTButtonCenterDefaults = @"XTButtonCenter";
+static NSString *const XTCacheVersion = @"3";
+
+static const NSTimeInterval XTChunkSeconds = 480.0;      // 8 minutes -> ~15 MB WAV
+static const NSUInteger XTSampleRate = 16000;
+static const NSUInteger XTTranslateBatchSize = 20;
+static const NSInteger XTMaxRetries = 3;
+static const NSTimeInterval XTAssetLoadTimeout = 30.0;
+static const NSTimeInterval XTTranscribeTimeout = 300.0;
+static const NSTimeInterval XTTranslateTimeout = 120.0;
+static const NSTimeInterval XTValidateTimeout = 25.0;
+static const NSTimeInterval XTExtractTimeout = 1800.0;   // hard cap
+
+static std::atomic<bool> gCancelRequested(false);
+static std::atomic<int> gGeneration(0);
+
+// Forward declarations shared between the engine and the overlay.
+static void XTStartTranslation(void);
+static void XTCancelWork(void);
+static void XTShowKeyAlert(void);
+static void XTShowMenu(void);
+static void XTPlaceButtonDefault(void);
+static void XTEnsureOverlay(void);
+static void XTStatus(NSString *text);
+static void XTAlert(NSString *title, NSString *message, NSArray<UIAlertAction *> *actions);
+static UIWindow *XTActiveWindow(void);
+static NSArray<UIWindow *> *XTAllWindows(void);
+
+#pragma mark - Small helpers
+
+static NSError *XTError(NSString *message) {
+    return [NSError errorWithDomain:@"XTranslate" code:1
+                           userInfo:@{NSLocalizedDescriptionKey: message ?: @"خطأ غير معروف"}];
 }
 
-static void XTFind(CALayer *layer, AVPlayer **best, CGFloat *score) {
-    if ([layer isKindOfClass:AVPlayerLayer.class]) {
-        AVPlayer *p = ((AVPlayerLayer *)layer).player;
-        CGFloat s = layer.bounds.size.width * layer.bounds.size.height;
-        if (p.rate > 0) s += 10000000;
-        if (p.currentItem && s > *score) { *score = s; *best = p; }
-    }
-    for (CALayer *sub in layer.sublayers) XTFind(sub, best, score);
+static NSString *XTTrim(NSString *text) {
+    return [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
 }
 
-static AVPlayer *XTPlayer(void) {
-    AVPlayer *p = nil;
-    CGFloat score = -1;
-    UIWindow *w = XTWindow();
-    if (w) XTFind(w.layer, &p, &score);
-    return p;
+static NSString *XTNormalizeKey(NSString *key) {
+    if (!key) return nil;
+    NSArray<NSString *> *parts = [key componentsSeparatedByCharactersInSet:
+                                  NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    return [parts componentsJoinedByString:@""];
 }
 
-static void XTStatus(NSString *text) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [gButton setTitle:text forState:UIControlStateNormal];
-    });
+static void XTMain(dispatch_block_t block) {
+    if (!block) return;
+    if ([NSThread isMainThread]) block();
+    else dispatch_async(dispatch_get_main_queue(), block);
 }
 
-static void XTAlert(NSString *msg) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        UIViewController *vc = XTWindow().rootViewController;
-        while (vc.presentedViewController) vc = vc.presentedViewController;
-        UIAlertController *a = [UIAlertController alertControllerWithTitle:@"XTranslate" message:msg preferredStyle:UIAlertControllerStyleAlert];
-        [a addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
-        [vc presentViewController:a animated:YES completion:nil];
-    });
-}
-
-static NSData *XTSend(NSURLRequest *req, NSString **err) {
-    __block NSData *out = nil;
-    __block NSString *problem = nil;
-    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-    [[NSURLSession.sharedSession dataTaskWithRequest:req completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
-        NSInteger code = [r isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)r).statusCode : 0;
-        if (e) problem = e.localizedDescription;
-        else if (code >= 300) problem = [NSString stringWithFormat:@"HTTP %ld: %@", (long)code, [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding]];
-        else out = d;
-        dispatch_semaphore_signal(sem);
-    }] resume];
-    dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
-    if (problem && err) *err = problem;
+static NSString *XTSHA256(NSString *string) {
+    NSData *data = [string dataUsingEncoding:NSUTF8StringEncoding];
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(data.bytes, (CC_LONG)data.length, digest);
+    NSMutableString *out = [NSMutableString stringWithCapacity:CC_SHA256_DIGEST_LENGTH * 2];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) [out appendFormat:@"%02x", digest[i]];
     return out;
 }
 
-static NSString *XTQuoted(NSString *line) {
-    NSRange a = [line rangeOfString:@"URI=\""];
-    if (a.location == NSNotFound) return nil;
-    NSString *rest = [line substringFromIndex:NSMaxRange(a)];
-    return [rest componentsSeparatedByString:@"\""].firstObject;
+static NSString *XTCacheDirectory(void) {
+    NSString *base = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
+    NSString *dir = [base stringByAppendingPathComponent:@"XTranslate"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir
+                              withIntermediateDirectories:YES attributes:nil error:nil];
+    return dir;
 }
 
-static NSData *XTMedia(NSURL *url, NSString **err) {
-    NSData *data = XTSend([NSURLRequest requestWithURL:url], err);
-    if (!data || ![url.path hasSuffix:@".m3u8"]) return data;
+static NSString *XTTempDirectory(void) {
+    NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"XTranslate"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir
+                              withIntermediateDirectories:YES attributes:nil error:nil];
+    return dir;
+}
+
+static NSString *XTMakeTempDirectory(void) {
+    NSString *dir = [XTTempDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir
+                              withIntermediateDirectories:YES attributes:nil error:nil];
+    return dir;
+}
+
+static void XTRemoveDirectory(NSString *path) {
+    if (path.length) [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+}
+
+static void XTCleanTempDirectory(void) {
+    NSFileManager *manager = [NSFileManager defaultManager];
+    NSString *directory = XTTempDirectory();
+    for (NSString *name in [manager contentsOfDirectoryAtPath:directory error:nil]) {
+        [manager removeItemAtPath:[directory stringByAppendingPathComponent:name] error:nil];
+    }
+}
+
+#pragma mark - Keychain
+
+static NSMutableDictionary *XTKeychainQuery(void) {
+    return [@{
+        (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+        (__bridge id)kSecAttrService: XTKeychainService,
+        (__bridge id)kSecAttrAccount: XTKeychainAccount
+    } mutableCopy];
+}
+
+static NSString *XTKeychainGet(void) {
+    NSString *fallback = [NSUserDefaults.standardUserDefaults stringForKey:XTFallbackKeyDefaults];
+    if (fallback.length) return fallback;
+
+    NSMutableDictionary *query = XTKeychainQuery();
+    query[(__bridge id)kSecReturnData] = @YES;
+    query[(__bridge id)kSecMatchLimit] = (__bridge id)kSecMatchLimitOne;
+    CFTypeRef result = NULL;
+    OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &result);
+    if (status != errSecSuccess || !result) return nil;
+    NSData *data = (__bridge_transfer NSData *)result;
+    return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+}
+
+static BOOL XTKeychainDelete(void) {
+    OSStatus status = SecItemDelete((__bridge CFDictionaryRef)XTKeychainQuery());
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:XTFallbackKeyDefaults];
+    return status == errSecSuccess || status == errSecItemNotFound;
+}
+
+static BOOL XTKeychainSet(NSString *value) {
+    value = XTNormalizeKey(value);
+    if (!value.length) return XTKeychainDelete();
+
+    NSData *data = [value dataUsingEncoding:NSUTF8StringEncoding];
+    NSMutableDictionary *query = XTKeychainQuery();
+    NSDictionary *attributes = @{(__bridge id)kSecValueData: data};
+    OSStatus status = SecItemUpdate((__bridge CFDictionaryRef)query,
+                                    (__bridge CFDictionaryRef)attributes);
+    if (status == errSecItemNotFound) {
+        query[(__bridge id)kSecValueData] = data;
+        query[(__bridge id)kSecAttrAccessible] = (__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly;
+        status = SecItemAdd((__bridge CFDictionaryRef)query, NULL);
+    }
+    if (status == errSecSuccess) {
+        [NSUserDefaults.standardUserDefaults removeObjectForKey:XTFallbackKeyDefaults];
+        return YES;
+    }
+    XTLog(@"keychain save failed: %d; using defaults fallback", (int)status);
+    [NSUserDefaults.standardUserDefaults setObject:value forKey:XTFallbackKeyDefaults];
+    return YES;
+}
+
+static void XTMigrateLegacyKey(void) {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSString *legacy = [defaults stringForKey:XTLegacyKeyDefaults];
+    if (legacy.length) {
+        if (!XTKeychainGet().length) XTKeychainSet(legacy);
+        [defaults removeObjectForKey:XTLegacyKeyDefaults];
+        XTLog(@"migrated legacy key to keychain");
+    }
+}
+
+#pragma mark - Subtitle cache
+
+static NSDictionary *XTCacheLoad(NSString *key) {
+    if (!key.length) return nil;
+    NSString *path = [XTCacheDirectory() stringByAppendingPathComponent:[key stringByAppendingPathExtension:@"json"]];
+    NSData *data = [NSData dataWithContentsOfFile:path];
+    if (!data) return nil;
+    id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if (![json isKindOfClass:NSDictionary.class]) return nil;
+    if (![json[@"v"] isEqual:XTCacheVersion]) return nil;
+    if (![json[@"subs"] isKindOfClass:NSArray.class]) return nil;
+    return json;
+}
+
+static void XTCacheSave(NSString *key, NSDictionary *payload) {
+    if (!key.length) return;
+    NSString *path = [XTCacheDirectory() stringByAppendingPathComponent:[key stringByAppendingPathExtension:@"json"]];
+    NSData *data = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+    if (data) [data writeToFile:path options:NSDataWritingAtomic error:nil];
+}
+
+static void XTCacheClear(void) {
+    NSFileManager *manager = [NSFileManager defaultManager];
+    NSString *directory = XTCacheDirectory();
+    for (NSString *name in [manager contentsOfDirectoryAtPath:directory error:nil]) {
+        [manager removeItemAtPath:[directory stringByAppendingPathComponent:name] error:nil];
+    }
+    XTLog(@"cache cleared");
+}
+
+#pragma mark - WAV chunk extraction
+
+@interface XTChunk : NSObject
+@property (nonatomic, copy) NSString *path;
+@property (nonatomic, assign) NSTimeInterval start;
+@property (nonatomic, assign) NSTimeInterval duration;
+@end
+
+@implementation XTChunk
+@end
+
+static NSData *XTWavHeader(uint32_t dataSize) {
+    uint32_t riffSize = 36 + dataSize;
+    uint32_t byteRate = (uint32_t)(XTSampleRate * 2);
+    uint32_t sampleRate = (uint32_t)XTSampleRate;
+    uint16_t blockAlign = 2;
+    uint16_t bitsPerSample = 16;
+    uint16_t channels = 1;
+    uint16_t format = 1; // PCM
+    uint32_t fmtSize = 16;
+
+    NSMutableData *data = [NSMutableData dataWithCapacity:44];
+    void (^put)(const void *, NSUInteger) = ^(const void *bytes, NSUInteger length) {
+        [data appendBytes:bytes length:length];
+    };
+
+    put("RIFF", 4);
+    uint32_t le32 = CFSwapInt32HostToLittle(riffSize); put(&le32, 4);
+    put("WAVE", 4);
+    put("fmt ", 4);
+    le32 = CFSwapInt32HostToLittle(fmtSize); put(&le32, 4);
+    uint16_t le16 = CFSwapInt16HostToLittle(format); put(&le16, 2);
+    le16 = CFSwapInt16HostToLittle(channels); put(&le16, 2);
+    le32 = CFSwapInt32HostToLittle(sampleRate); put(&le32, 4);
+    le32 = CFSwapInt32HostToLittle(byteRate); put(&le32, 4);
+    le16 = CFSwapInt16HostToLittle(blockAlign); put(&le16, 2);
+    le16 = CFSwapInt16HostToLittle(bitsPerSample); put(&le16, 2);
+    put("data", 4);
+    le32 = CFSwapInt32HostToLittle(dataSize); put(&le32, 4);
+    return data;
+}
+
+static NSData *XTSampleBufferData(CMSampleBufferRef sampleBuffer) {
+    CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sampleBuffer);
+    if (!block) return nil;
+    size_t length = CMBlockBufferGetDataLength(block);
+    if (!length) return nil;
+    NSMutableData *data = [NSMutableData dataWithLength:length];
+    OSStatus status = CMBlockBufferCopyDataBytes(block, 0, length, data.mutableBytes);
+    return status == kCMBlockBufferNoErr ? data : nil;
+}
+
+static XTChunk *XTWriteChunk(NSMutableData *pcm,
+                             NSTimeInterval start,
+                             NSString *directory,
+                             NSUInteger index,
+                             NSError **error) {
+    if (!pcm.length) return nil;
+    XTChunk *chunk = [XTChunk new];
+    chunk.path = [directory stringByAppendingPathComponent:
+                  [NSString stringWithFormat:@"chunk-%03lu.wav", (unsigned long)index]];
+    chunk.start = start;
+    chunk.duration = (double)pcm.length / (double)(XTSampleRate * 2);
+
+    NSMutableData *wav = [XTWavHeader((uint32_t)pcm.length) mutableCopy];
+    [wav appendData:pcm];
+    NSError *writeError = nil;
+    if (![wav writeToFile:chunk.path options:NSDataWritingAtomic error:&writeError]) {
+        if (error) *error = writeError ?: XTError(@"تعذر حفظ ملف الصوت المؤقت.");
+        return nil;
+    }
+    return chunk;
+}
+
+// Reads the audio track of the *playing asset* and writes mono 16 kHz PCM WAV
+// chunks. This works for MP4, HLS, TS and local files, and inherits the headers
+// and cookies that AVFoundation already used for the player.
+static NSArray<XTChunk *> *XTExtractAudioChunks(AVAsset *asset,
+                                                NSString *directory,
+                                                NSError **error,
+                                                BOOL (^isCancelled)(void),
+                                                void (^progress)(double)) {
+    if (!asset) {
+        if (error) *error = XTError(@"لا يوجد فيديو.");
+        return nil;
+    }
+    if (asset.hasProtectedContent) {
+        if (error) *error = XTError(@"هذا المحتوى محمي (DRM) ولا يمكن استخراج صوته.");
+        return nil;
+    }
+
+    AVAssetTrack *audioTrack = [asset tracksWithMediaType:AVMediaTypeAudio].firstObject;
+    if (!audioTrack) {
+        if (error) *error = XTError(@"هذا الفيديو لا يحتوي على مسار صوتي.");
+        return nil;
+    }
+
+    double duration = CMTimeGetSeconds(asset.duration);
+    if (isnan(duration) || isinf(duration) || duration <= 0.01) {
+        if (error) *error = XTError(@"البث المباشر أو المدة غير المعروفة غير مدعوم. استخدم فيديو مسجلاً.");
+        return nil;
+    }
+
+    NSError *readerError = nil;
+    AVAssetReader *reader = [[AVAssetReader alloc] initWithAsset:asset error:&readerError];
+    if (!reader) {
+        if (error) *error = readerError ?: XTError(@"تعذر قراءة الفيديو.");
+        return nil;
+    }
+
+    NSDictionary *settings = @{
+        AVFormatIDKey: @(kAudioFormatLinearPCM),
+        AVSampleRateKey: @(XTSampleRate),
+        AVNumberOfChannelsKey: @1,
+        AVLinearPCMBitDepthKey: @16,
+        AVLinearPCMIsFloatKey: @NO,
+        AVLinearPCMIsBigEndianKey: @NO,
+        AVLinearPCMIsNonInterleaved: @NO
+    };
+    AVAssetReaderTrackOutput *output = [[AVAssetReaderTrackOutput alloc] initWithTrack:audioTrack
+                                                                      outputSettings:settings];
+    output.alwaysCopiesSampleData = NO;
+    if (![reader canAddOutput:output]) {
+        if (error) *error = XTError(@"تعذر إعداد استخراج الصوت.");
+        return nil;
+    }
+    [reader addOutput:output];
+    if (![reader startReading]) {
+        if (error) *error = reader.error ?: XTError(@"تعذر بدء قراءة الصوت.");
+        return nil;
+    }
+
+    NSMutableArray<XTChunk *> *chunks = [NSMutableArray array];
+    NSMutableData *pcm = [NSMutableData data];
+    NSUInteger samplesInChunk = 0;
+    NSTimeInterval chunkStart = 0;
+    BOOL chunkStarted = NO;
+    NSUInteger chunkIndex = 0;
+    CFAbsoluteTime startedAt = CFAbsoluteTimeGetCurrent();
+    NSTimeInterval lastReported = -1;
+    NSTimeInterval baseTime = -1;
+
+    while (reader.status == AVAssetReaderStatusReading) {
+        if (isCancelled && isCancelled()) {
+            [reader cancelReading];
+            if (error) *error = XTError(@"تم الإلغاء.");
+            return nil;
+        }
+        if (CFAbsoluteTimeGetCurrent() - startedAt > XTExtractTimeout) {
+            [reader cancelReading];
+            if (error) *error = XTError(@"استغرق استخراج الصوت وقتاً طويلاً.");
+            return nil;
+        }
+
+        BOOL gotSample = NO;
+        @autoreleasepool {
+            CMSampleBufferRef sampleBuffer = [output copyNextSampleBuffer];
+            if (sampleBuffer) {
+                gotSample = YES;
+                NSTimeInterval timestamp = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sampleBuffer));
+                if (baseTime < 0) baseTime = timestamp;
+                NSTimeInterval relative = timestamp - baseTime;
+                if (!chunkStarted) {
+                    chunkStart = relative;
+                    chunkStarted = YES;
+                }
+
+                NSData *data = XTSampleBufferData(sampleBuffer);
+                if (data.length) {
+                    [pcm appendData:data];
+                    samplesInChunk = pcm.length / 2; // 16-bit mono
+                }
+
+                if (progress && relative - lastReported >= 1.0) {
+                    lastReported = relative;
+                    double fraction = duration > 0 ? MIN(1.0, MAX(0.0, relative / duration)) : 0;
+                    progress(fraction);
+                }
+
+                if (samplesInChunk >= XTSampleRate * (NSUInteger)XTChunkSeconds) {
+                    NSError *writeError = nil;
+                    XTChunk *chunk = XTWriteChunk(pcm, chunkStart, directory, chunkIndex++, &writeError);
+                    if (!chunk) {
+                        CFRelease(sampleBuffer);
+                        [reader cancelReading];
+                        if (error) *error = writeError;
+                        return nil;
+                    }
+                    [chunks addObject:chunk];
+                    pcm = [NSMutableData data];
+                    samplesInChunk = 0;
+                    chunkStarted = NO;
+                }
+                CFRelease(sampleBuffer);
+            }
+        }
+        if (!gotSample) break;
+    }
+
+    if (reader.status == AVAssetReaderStatusFailed && !chunks.count && !pcm.length) {
+        if (error) *error = reader.error ?: XTError(@"تعذر قراءة الصوت.");
+        return nil;
+    }
+
+    if (pcm.length) {
+        NSError *writeError = nil;
+        XTChunk *chunk = XTWriteChunk(pcm, chunkStart, directory, chunkIndex, &writeError);
+        if (!chunk) {
+            if (error) *error = writeError;
+            return nil;
+        }
+        [chunks addObject:chunk];
+    }
+
+    if (!chunks.count) {
+        if (error) *error = XTError(@"لم يُعثر على صوت في الفيديو.");
+        return nil;
+    }
+    if (progress) progress(1.0);
+    XTLog(@"extracted %lu audio chunks", (unsigned long)chunks.count);
+    return chunks;
+}
+
+#pragma mark - Groq HTTP
+
+static NSString *XTResponseSnippet(NSData *data) {
+    if (!data.length) return @"";
     NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-    NSArray *lines = [text componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet];
-    for (NSString *l in lines) {
-        if ([l hasPrefix:@"#EXT-X-MEDIA:"] && [l containsString:@"TYPE=AUDIO"] && XTQuoted(l))
-            return XTMedia([NSURL URLWithString:XTQuoted(l) relativeToURL:url].absoluteURL, err);
+    if (!text) return @"";
+    text = XTTrim(text);
+    if (text.length > 300) text = [text substringToIndex:300];
+    return text;
+}
+
+static NSURLSession *XTNewSession(NSTimeInterval timeout) {
+    NSURLSessionConfiguration *config = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    config.timeoutIntervalForRequest = timeout;
+    config.timeoutIntervalForResource = MAX(timeout * 3.0, 300.0);
+    config.HTTPShouldSetCookies = NO;
+    config.HTTPCookieAcceptPolicy = NSHTTPCookieAcceptPolicyNever;
+    return [NSURLSession sessionWithConfiguration:config];
+}
+
+static NSData *XTPerformRequest(NSURLRequest *request,
+                                NSTimeInterval timeout,
+                                BOOL (^isCancelled)(void),
+                                NSHTTPURLResponse **outResponse,
+                                NSError **outError) {
+    __block NSData *resultData = nil;
+    __block NSHTTPURLResponse *resultResponse = nil;
+    __block NSError *resultError = nil;
+    dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
+    NSURLSession *session = XTNewSession(timeout);
+    NSURLSessionDataTask *task = [session dataTaskWithRequest:request
+                                           completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        resultData = data;
+        if ([response isKindOfClass:NSHTTPURLResponse.class]) resultResponse = (NSHTTPURLResponse *)response;
+        resultError = error;
+        dispatch_semaphore_signal(semaphore);
+    }];
+    [task resume];
+
+    CFAbsoluteTime started = CFAbsoluteTimeGetCurrent();
+    NSTimeInterval limit = timeout + 15.0;
+    BOOL cancelled = NO;
+    while (YES) {
+        if (isCancelled && isCancelled()) {
+            cancelled = YES;
+            [task cancel];
+            break;
+        }
+        long result = dispatch_semaphore_wait(semaphore,
+            dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)));
+        if (result == 0) break;
+        if (CFAbsoluteTimeGetCurrent() - started > limit) {
+            [task cancel];
+            break;
+        }
     }
-    NSMutableData *joined = [NSMutableData data];
-    BOOL hasMap = NO;
-    for (NSString *l in lines) {
-        NSString *part = nil;
-        if ([l hasPrefix:@"#EXT-X-MAP:"]) { part = XTQuoted(l); hasMap = YES; }
-        else if (l.length && ![l hasPrefix:@"#"] && hasMap) part = l;
-        if (!part) continue;
-        NSData *chunk = XTSend([NSURLRequest requestWithURL:[NSURL URLWithString:part relativeToURL:url]], err);
-        if (!chunk) return nil;
-        [joined appendData:chunk];
-        if (joined.length > 24 * 1024 * 1024) { *err = @"الفيديو أكبر من الحد"; return nil; }
+
+    if (cancelled) {
+        [session invalidateAndCancel];
+        if (outError) *outError = XTError(@"تم الإلغاء.");
+        return nil;
     }
-    if (!joined.length) { *err = @"صيغة HLS غير مدعومة"; return nil; }
-    return joined;
+    if (!resultData && !resultResponse && !resultError) {
+        [session invalidateAndCancel];
+        if (outError) *outError = XTError(@"انتهت مهلة الاتصال بـ Groq.");
+        return nil;
+    }
+    [session finishTasksAndInvalidate];
+    if (outResponse) *outResponse = resultResponse;
+    if (outError) *outError = resultError;
+    return resultData;
 }
 
-static NSMutableURLRequest *XTRequest(NSString *path, NSString *type) {
-    NSString *key = [NSUserDefaults.standardUserDefaults stringForKey:@"XTGroqKey"];
-    NSMutableURLRequest *r = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:[@"https://api.groq.com/openai/v1/" stringByAppendingString:path]]];
-    r.HTTPMethod = @"POST";
-    r.timeoutInterval = 120;
-    [r setValue:[@"Bearer " stringByAppendingString:key ?: @""] forHTTPHeaderField:@"Authorization"];
-    [r setValue:type forHTTPHeaderField:@"Content-Type"];
-    return r;
+static NSData *XTPerformUpload(NSURLRequest *request,
+                               NSString *filePath,
+                               NSTimeInterval timeout,
+                               BOOL (^isCancelled)(void),
+                               NSHTTPURLResponse **outResponse,
+                               NSError **outError) {
+    __block NSData *resultData = nil;
+    __block NSHTTPURLResponse *resultResponse = nil;
+    __block NSError *resultError = nil;
+    dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
+    NSURLSession *session = XTNewSession(timeout);
+    NSURLSessionUploadTask *task = [session uploadTaskWithRequest:request
+                                                         fromFile:[NSURL fileURLWithPath:filePath]
+                                                completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        resultData = data;
+        if ([response isKindOfClass:NSHTTPURLResponse.class]) resultResponse = (NSHTTPURLResponse *)response;
+        resultError = error;
+        dispatch_semaphore_signal(semaphore);
+    }];
+    [task resume];
+
+    CFAbsoluteTime started = CFAbsoluteTimeGetCurrent();
+    NSTimeInterval limit = timeout + 15.0;
+    BOOL cancelled = NO;
+    while (YES) {
+        if (isCancelled && isCancelled()) {
+            cancelled = YES;
+            [task cancel];
+            break;
+        }
+        long result = dispatch_semaphore_wait(semaphore,
+            dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)));
+        if (result == 0) break;
+        if (CFAbsoluteTimeGetCurrent() - started > limit) {
+            [task cancel];
+            break;
+        }
+    }
+
+    if (cancelled) {
+        [session invalidateAndCancel];
+        if (outError) *outError = XTError(@"تم الإلغاء.");
+        return nil;
+    }
+    if (!resultData && !resultResponse && !resultError) {
+        [session invalidateAndCancel];
+        if (outError) *outError = XTError(@"انتهت مهلة رفع الصوت إلى Groq.");
+        return nil;
+    }
+    [session finishTasksAndInvalidate];
+    if (outResponse) *outResponse = resultResponse;
+    if (outError) *outError = resultError;
+    return resultData;
 }
 
-static NSArray *XTTranscribe(NSData *media, NSString **err) {
-    NSString *b = NSUUID.UUID.UUIDString;
-    NSMutableData *body = [NSMutableData data];
-    void (^add)(NSString *) = ^(NSString *s) { [body appendData:[s dataUsingEncoding:NSUTF8StringEncoding]]; };
-    NSDictionary *fields = @{@"model": @"whisper-large-v3-turbo", @"response_format": @"verbose_json"};
-    for (NSString *k in fields)
-        add([NSString stringWithFormat:@"--%@\r\nContent-Disposition: form-data; name=\"%@\"\r\n\r\n%@\r\n", b, k, fields[k]]);
-    add([NSString stringWithFormat:@"--%@\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.mp4\"\r\nContent-Type: audio/mp4\r\n\r\n", b]);
-    [body appendData:media];
-    add([NSString stringWithFormat:@"\r\n--%@--\r\n", b]);
-    NSMutableURLRequest *r = XTRequest(@"audio/transcriptions", [@"multipart/form-data; boundary=" stringByAppendingString:b]);
-    r.HTTPBody = body;
-    NSData *d = XTSend(r, err);
-    if (!d) return nil;
-    NSDictionary *json = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
-    return [json isKindOfClass:NSDictionary.class] ? json[@"segments"] : nil;
+static NSData *XTRequestWithRetry(NSURLRequest *request,
+                                  NSString *uploadPath,
+                                  NSTimeInterval timeout,
+                                  BOOL (^isCancelled)(void),
+                                  NSHTTPURLResponse **outResponse,
+                                  NSError **outError) {
+    NSError *lastError = nil;
+    NSHTTPURLResponse *lastResponse = nil;
+
+    for (NSInteger attempt = 0; attempt <= XTMaxRetries; attempt++) {
+        if (isCancelled && isCancelled()) {
+            if (outError) *outError = XTError(@"تم الإلغاء.");
+            return nil;
+        }
+
+        NSError *transportError = nil;
+        NSHTTPURLResponse *response = nil;
+        NSData *data = uploadPath
+            ? XTPerformUpload(request, uploadPath, timeout, isCancelled, &response, &transportError)
+            : XTPerformRequest(request, timeout, isCancelled, &response, &transportError);
+
+        NSInteger code = response.statusCode;
+        if (data && code >= 200 && code < 300) {
+            if (outResponse) *outResponse = response;
+            return data;
+        }
+        if (code == 401 || code == 403) {
+            if (outResponse) *outResponse = response;
+            if (outError) *outError = XTError(@"مفتاح Groq غير صالح أو منتهي. اضغط «تعيين المفتاح».");
+            return nil;
+        }
+        if (code == 413) {
+            if (outResponse) *outResponse = response;
+            if (outError) *outError = XTError(@"الملف الصوتي أكبر من الحد المسموح لدى Groq.");
+            return nil;
+        }
+
+        NSString *snippet = XTResponseSnippet(data);
+        lastError = transportError ?: XTError([NSString stringWithFormat:@"خطأ من Groq (HTTP %ld): %@",
+                                               (long)code, snippet]);
+        lastResponse = response;
+
+        BOOL retryable = (transportError != nil) || code == 408 || code == 429 || code >= 500;
+        if (!retryable || attempt == XTMaxRetries) break;
+
+        NSTimeInterval delay = pow(2.0, attempt);
+        if (code == 429) {
+            NSString *retryAfter = [response valueForHTTPHeaderField:@"Retry-After"];
+            if ([retryAfter doubleValue] > 0) delay = MAX(delay, [retryAfter doubleValue]);
+        }
+        delay += (arc4random_uniform(400) / 1000.0);
+        XTStatus([NSString stringWithFormat:@"انتظار %ds", (int)ceil(delay)]);
+        XTLog(@"retrying Groq in %.1fs (HTTP %ld)", delay, (long)code);
+
+        CFAbsoluteTime until = CFAbsoluteTimeGetCurrent() + delay;
+        while (CFAbsoluteTimeGetCurrent() < until) {
+            if (isCancelled && isCancelled()) {
+                if (outError) *outError = XTError(@"تم الإلغاء.");
+                return nil;
+            }
+            [NSThread sleepForTimeInterval:0.1];
+        }
+    }
+
+    if (outResponse) *outResponse = lastResponse;
+    if (outError) *outError = lastError ?: XTError(@"تعذر الاتصال بـ Groq.");
+    return nil;
 }
 
-static NSArray *XTTranslate(NSArray *texts, NSString **err) {
-    NSString *input = [[NSString alloc] initWithData:[NSJSONSerialization dataWithJSONObject:@{@"t": texts} options:0 error:nil] encoding:NSUTF8StringEncoding];
+static NSMutableURLRequest *XTAPIRequest(NSString *path) {
+    NSString *key = XTKeychainGet() ?: @"";
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:
+        [NSURL URLWithString:[@"https://api.groq.com/openai/v1/" stringByAppendingString:path]]];
+    request.HTTPMethod = @"POST";
+    [request setValue:[@"Bearer " stringByAppendingString:key] forHTTPHeaderField:@"Authorization"];
+    [request setValue:@"application/json" forHTTPHeaderField:@"Accept"];
+    return request;
+}
+
+static BOOL XTValidateKey(NSString *key, NSError **error) {
+    key = XTNormalizeKey(key);
+    if (!key.length) {
+        if (error) *error = XTError(@"لم يتم إدخال مفتاح Groq.");
+        return NO;
+    }
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:
+        [NSURL URLWithString:@"https://api.groq.com/openai/v1/models"]];
+    request.HTTPMethod = @"GET";
+    [request setValue:[@"Bearer " stringByAppendingString:key] forHTTPHeaderField:@"Authorization"];
+
+    NSHTTPURLResponse *response = nil;
+    NSError *transportError = nil;
+    XTPerformRequest(request, XTValidateTimeout, nil, &response, &transportError);
+    NSInteger code = response.statusCode;
+    XTLog(@"key validation HTTP %ld", (long)code);
+
+    if (code == 200) return YES;
+    if (code == 401 || code == 403) {
+        if (error) *error = XTError(@"مفتاح Groq غير صالح أو منتهي.");
+    } else if (transportError) {
+        if (error) *error = transportError;
+    } else {
+        if (error) *error = XTError([NSString stringWithFormat:@"تعذر التحقق من المفتاح (HTTP %ld).", (long)code]);
+    }
+    return NO;
+}
+
+#pragma mark - Transcription
+
+static NSString *XTBuildMultipart(NSString *wavPath,
+                                  NSString *boundary,
+                                  NSString *model,
+                                  NSError **error) {
+    NSString *outPath = [XTTempDirectory() stringByAppendingPathComponent:
+                         [NSString stringWithFormat:@"xt-upload-%@.bin", NSUUID.UUID.UUIDString]];
+
+    NSMutableData *head = [NSMutableData data];
+    void (^add)(NSString *) = ^(NSString *text) {
+        [head appendData:[text dataUsingEncoding:NSUTF8StringEncoding]];
+    };
+    add([NSString stringWithFormat:@"--%@\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n%@\r\n", boundary, model]);
+    add([NSString stringWithFormat:@"--%@\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\nverbose_json\r\n", boundary]);
+    add([NSString stringWithFormat:@"--%@\r\nContent-Disposition: form-data; name=\"temperature\"\r\n\r\n0\r\n", boundary]);
+    add([NSString stringWithFormat:@"--%@\r\nContent-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\nContent-Type: audio/wav\r\n\r\n", boundary]);
+    NSString *tail = [NSString stringWithFormat:@"\r\n--%@--\r\n", boundary];
+
+    @try {
+        [[NSFileManager defaultManager] createFileAtPath:outPath contents:nil attributes:nil];
+        NSFileHandle *out = [NSFileHandle fileHandleForWritingAtPath:outPath];
+        NSFileHandle *in = [NSFileHandle fileHandleForReadingAtPath:wavPath];
+        if (!out || !in) {
+            @throw [NSException exceptionWithName:@"XTMultipart"
+                                           reason:@"تعذر فتح ملف الصوت المؤقت."
+                                         userInfo:nil];
+        }
+        [out writeData:head];
+        while (YES) {
+            @autoreleasepool {
+                NSData *chunk = [in readDataOfLength:1024 * 1024];
+                if (!chunk.length) break;
+                [out writeData:chunk];
+            }
+        }
+        [in closeFile];
+        [out writeData:[tail dataUsingEncoding:NSUTF8StringEncoding]];
+        [out closeFile];
+        return outPath;
+    } @catch (NSException *exception) {
+        [[NSFileManager defaultManager] removeItemAtPath:outPath error:nil];
+        if (error) *error = XTError(exception.reason ?: @"تعذر تجهيز ملف الإرسال.");
+        return nil;
+    }
+}
+
+static NSArray<NSDictionary *> *XTTranscribeChunk(NSString *wavPath,
+                                                   NSTimeInterval fallbackDuration,
+                                                   BOOL (^isCancelled)(void),
+                                                   NSError **error) {
+    NSArray<NSString *> *models = @[@"whisper-large-v3-turbo", @"whisper-large-v3"];
+    NSError *lastError = nil;
+
+    for (NSString *model in models) {
+        if (isCancelled && isCancelled()) {
+            if (error) *error = XTError(@"تم الإلغاء.");
+            return nil;
+        }
+        NSString *boundary = [NSString stringWithFormat:@"----XTranslate%@", NSUUID.UUID.UUIDString];
+        NSError *buildError = nil;
+        NSString *bodyPath = XTBuildMultipart(wavPath, boundary, model, &buildError);
+        if (!bodyPath) {
+            if (error) *error = buildError;
+            return nil;
+        }
+
+        NSMutableURLRequest *request = XTAPIRequest(@"audio/transcriptions");
+        [request setValue:[@"multipart/form-data; boundary=" stringByAppendingString:boundary]
+       forHTTPHeaderField:@"Content-Type"];
+        NSHTTPURLResponse *response = nil;
+        NSError *requestError = nil;
+        NSData *data = XTRequestWithRetry(request, bodyPath, XTTranscribeTimeout,
+                                          isCancelled, &response, &requestError);
+        [[NSFileManager defaultManager] removeItemAtPath:bodyPath error:nil];
+
+        if (!data) {
+            lastError = requestError;
+            NSInteger code = response.statusCode;
+            BOOL modelProblem = (code == 404) ||
+                (code == 400 && [requestError.localizedDescription containsString:@"model"]);
+            if (modelProblem) {
+                XTLog(@"transcription model %@ unavailable, trying fallback", model);
+                continue;
+            }
+            if (error) *error = requestError;
+            return nil;
+        }
+
+        id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if (![json isKindOfClass:NSDictionary.class]) {
+            if (error) *error = XTError(@"رد غير مفهوم من خدمة الاستماع.");
+            return nil;
+        }
+
+        NSMutableArray<NSDictionary *> *segments = [NSMutableArray array];
+        NSArray *rawSegments = json[@"segments"];
+        if ([rawSegments isKindOfClass:NSArray.class]) {
+            for (id item in rawSegments) {
+                if (![item isKindOfClass:NSDictionary.class]) continue;
+                NSString *text = item[@"text"];
+                NSNumber *start = item[@"start"];
+                NSNumber *end = item[@"end"];
+                NSNumber *noSpeech = item[@"no_speech_prob"];
+                if (![text isKindOfClass:NSString.class] ||
+                    ![start isKindOfClass:NSNumber.class] ||
+                    ![end isKindOfClass:NSNumber.class]) continue;
+                if ([noSpeech isKindOfClass:NSNumber.class] && noSpeech.doubleValue > 0.8) continue;
+                text = XTTrim(text);
+                if (!text.length) continue;
+                [segments addObject:@{@"start": start, @"end": end, @"text": text}];
+            }
+        }
+        if (!segments.count) {
+            NSString *text = json[@"text"];
+            if ([text isKindOfClass:NSString.class] && XTTrim(text).length) {
+                [segments addObject:@{
+                    @"start": @0,
+                    @"end": @(MAX(0.1, fallbackDuration)),
+                    @"text": XTTrim(text)
+                }];
+            }
+        }
+        return segments;
+    }
+
+    if (error) *error = lastError ?: XTError(@"تعذر تحويل الصوت إلى نص.");
+    return nil;
+}
+
+#pragma mark - Translation
+
+static NSString *XTTranslationSystemPrompt(BOOL useSchema) {
+    NSString *base = @"You are a professional subtitle translator. Translate every \"t\" value into Modern Standard Arabic. Keep each item's \"i\" exactly as given. Do not merge, split, reorder, omit, or add items. Preserve names, numbers, and formatting. Return only valid JSON.";
+    if (useSchema) return [base stringByAppendingString:@" The response must match the provided JSON schema."];
+    return [base stringByAppendingString:@" Return JSON exactly like {\"items\":[{\"i\":0,\"t\":\"...\"}]}."];
+}
+
+static NSString *XTStripFences(NSString *text) {
+    text = XTTrim(text);
+    if ([text hasPrefix:@"```"]) {
+        NSRange newline = [text rangeOfString:@"\n"];
+        if (newline.location != NSNotFound) text = [text substringFromIndex:NSMaxRange(newline)];
+        if ([text hasSuffix:@"```"]) text = [text substringToIndex:text.length - 3];
+        text = XTTrim(text);
+    }
+    return text;
+}
+
+static NSString *XTExtractJSONObject(NSString *text) {
+    NSRange first = [text rangeOfString:@"{"];
+    NSRange last = [text rangeOfString:@"}" options:NSBackwardsSearch];
+    if (first.location != NSNotFound && last.location != NSNotFound && last.location > first.location) {
+        return [text substringWithRange:NSMakeRange(first.location, last.location - first.location + 1)];
+    }
+    return text;
+}
+
+static NSArray<NSString *> *XTTranslateBatchFormat(NSArray<NSString *> *texts,
+                                                    BOOL useSchema,
+                                                    BOOL (^isCancelled)(void),
+                                                    NSHTTPURLResponse **outResponse,
+                                                    NSError **error) {
+    NSMutableArray *items = [NSMutableArray arrayWithCapacity:texts.count];
+    for (NSUInteger i = 0; i < texts.count; i++) {
+        [items addObject:@{@"i": @(i), @"t": texts[i] ?: @""}];
+    }
+    NSData *userData = [NSJSONSerialization dataWithJSONObject:@{@"items": items} options:0 error:nil];
+    NSString *userJSON = [[NSString alloc] initWithData:userData encoding:NSUTF8StringEncoding] ?: @"{\"items\":[]}";
+
+    id responseFormat;
+    if (useSchema) {
+        responseFormat = @{
+            @"type": @"json_schema",
+            @"json_schema": @{
+                @"name": @"xt_translation",
+                @"strict": @YES,
+                @"schema": @{
+                    @"type": @"object",
+                    @"properties": @{
+                        @"items": @{
+                            @"type": @"array",
+                            @"items": @{
+                                @"type": @"object",
+                                @"properties": @{
+                                    @"i": @{@"type": @"integer"},
+                                    @"t": @{@"type": @"string"}
+                                },
+                                @"required": @[@"i", @"t"],
+                                @"additionalProperties": @NO
+                            }
+                        }
+                    },
+                    @"required": @[@"items"],
+                    @"additionalProperties": @NO
+                }
+            }
+        };
+    } else {
+        responseFormat = @{@"type": @"json_object"};
+    }
+
     NSDictionary *payload = @{
         @"model": @"openai/gpt-oss-120b",
-        @"response_format": @{@"type": @"json_object"},
+        @"temperature": @0.2,
+        @"max_completion_tokens": @8192,
+        @"response_format": responseFormat,
         @"messages": @[
-            @{@"role": @"system", @"content": @"Translate each string in t to Arabic. Reply only with JSON {\"t\":[...]} with the same number of items and order."},
-            @{@"role": @"user", @"content": input}]};
-    NSMutableURLRequest *r = XTRequest(@"chat/completions", @"application/json");
-    r.HTTPBody = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
-    NSData *d = XTSend(r, err);
-    if (!d) return nil;
-    NSDictionary *json = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+            @{@"role": @"system", @"content": XTTranslationSystemPrompt(useSchema)},
+            @{@"role": @"user", @"content": userJSON}
+        ]
+    };
+    NSData *body = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+    NSMutableURLRequest *request = XTAPIRequest(@"chat/completions");
+    request.HTTPBody = body;
+
+    NSHTTPURLResponse *response = nil;
+    NSError *requestError = nil;
+    NSData *data = XTRequestWithRetry(request, nil, XTTranslateTimeout,
+                                      isCancelled, &response, &requestError);
+    if (outResponse) *outResponse = response;
+    if (!data) {
+        if (error) *error = requestError;
+        return nil;
+    }
+
+    id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if (![json isKindOfClass:NSDictionary.class]) {
+        if (error) *error = XTError(@"رد غير مفهوم من خدمة الترجمة.");
+        return nil;
+    }
     NSArray *choices = json[@"choices"];
-    NSString *content = [choices.firstObject valueForKeyPath:@"message.content"];
-    if (![content isKindOfClass:NSString.class]) return nil;
-    NSDictionary *result = [NSJSONSerialization JSONObjectWithData:[content dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
-    NSArray *out = [result isKindOfClass:NSDictionary.class] ? result[@"t"] : nil;
-    return [out isKindOfClass:NSArray.class] ? out : nil;
+    if (![choices isKindOfClass:NSArray.class] || !choices.count) {
+        if (error) *error = XTError(@"رد فارغ من خدمة الترجمة.");
+        return nil;
+    }
+    id firstChoice = choices.firstObject;
+    id message = [firstChoice isKindOfClass:NSDictionary.class] ? ((NSDictionary *)firstChoice)[@"message"] : nil;
+    NSString *content = [message isKindOfClass:NSDictionary.class] ? ((NSDictionary *)message)[@"content"] : nil;
+    if (![content isKindOfClass:NSString.class] || !content.length) {
+        if (error) *error = XTError(@"خدمة الترجمة أعادت نصاً فارغاً.");
+        return nil;
+    }
+
+    content = XTStripFences(content);
+    id parsed = [NSJSONSerialization JSONObjectWithData:[content dataUsingEncoding:NSUTF8StringEncoding]
+                                                options:0 error:nil];
+    if (![parsed isKindOfClass:NSDictionary.class]) {
+        NSString *candidate = XTExtractJSONObject(content);
+        if (![candidate isEqualToString:content]) {
+            parsed = [NSJSONSerialization JSONObjectWithData:[candidate dataUsingEncoding:NSUTF8StringEncoding]
+                                                     options:0 error:nil];
+        }
+    }
+    if (![parsed isKindOfClass:NSDictionary.class]) {
+        if (error) *error = XTError(@"رد الترجمة ليس JSON صالحاً.");
+        return nil;
+    }
+
+    NSArray *resultItems = ((NSDictionary *)parsed)[@"items"];
+    if ([resultItems isKindOfClass:NSArray.class]) {
+        NSMutableDictionary<NSNumber *, NSString *> *map = [NSMutableDictionary dictionary];
+        for (id item in resultItems) {
+            if (![item isKindOfClass:NSDictionary.class]) continue;
+            id index = ((NSDictionary *)item)[@"i"];
+            NSString *text = ((NSDictionary *)item)[@"t"];
+            if (![text isKindOfClass:NSString.class]) continue;
+            NSInteger value = -1;
+            if ([index isKindOfClass:NSNumber.class]) value = [index integerValue];
+            else if ([index isKindOfClass:NSString.class]) value = [(NSString *)index integerValue];
+            if (value >= 0 && value < (NSInteger)texts.count) map[@(value)] = text;
+        }
+        NSMutableArray<NSString *> *out = [NSMutableArray arrayWithCapacity:texts.count];
+        for (NSUInteger i = 0; i < texts.count; i++) {
+            NSString *text = map[@(i)];
+            [out addObject:text.length ? text : texts[i]];
+        }
+        return out;
+    }
+
+    // Backward-compatible shape: {"t": ["...", "..."]}
+    NSArray *legacy = ((NSDictionary *)parsed)[@"t"];
+    if ([legacy isKindOfClass:NSArray.class]) {
+        NSMutableArray<NSString *> *out = [NSMutableArray arrayWithCapacity:texts.count];
+        for (NSUInteger i = 0; i < texts.count; i++) {
+            id text = i < legacy.count ? legacy[i] : nil;
+            if ([text isKindOfClass:NSString.class] && [(NSString *)text length]) {
+                [out addObject:text];
+            } else {
+                [out addObject:texts[i]];
+            }
+        }
+        return out;
+    }
+
+    if (error) *error = XTError(@"رد الترجمة لا يطابق الصيغة المطلوبة.");
+    return nil;
 }
 
-static void XTRun(NSURL *url, AVPlayerItem *item) {
-    NSString *err = nil;
-    XTStatus(@"تحميل");
-    NSData *media = XTMedia(url, &err);
-    NSArray *segments = nil;
-    if (media && media.length <= 24 * 1024 * 1024) {
-        XTStatus(@"استماع");
-        segments = XTTranscribe(media, &err);
+static NSArray<NSString *> *XTTranslateBatch(NSArray<NSString *> *texts,
+                                              BOOL (^isCancelled)(void),
+                                              NSError **error) {
+    NSHTTPURLResponse *response = nil;
+    NSError *firstError = nil;
+    NSArray *result = XTTranslateBatchFormat(texts, YES, isCancelled, &response, &firstError);
+    if (result) return result;
+
+    BOOL parseProblem = (response.statusCode == 200 && firstError != nil);
+    if (response.statusCode == 400 || response.statusCode == 422 || parseProblem) {
+        XTLog(@"json_schema rejected, retrying with json_object: %@", firstError.localizedDescription);
+        NSError *secondError = nil;
+        result = XTTranslateBatchFormat(texts, NO, isCancelled, &response, &secondError);
+        if (result) return result;
+        if (error) *error = secondError ?: firstError;
+        return nil;
     }
-    NSMutableArray *subs = [NSMutableArray array];
-    BOOL failed = NO;
-    XTStatus(@"ترجمة");
-    for (NSUInteger i = 0; i < segments.count; i += 40) {
-        NSArray *batch = [segments subarrayWithRange:NSMakeRange(i, MIN((NSUInteger)40, segments.count - i))];
-        NSArray *source = [batch valueForKey:@"text"];
-        NSArray *arabic = XTTranslate(source, &err);
-        if (arabic.count != source.count) { arabic = source; failed = YES; }
-        for (NSUInteger j = 0; j < batch.count; j++)
-            [subs addObject:@{@"s": batch[j][@"start"], @"e": batch[j][@"end"], @"t": [arabic[j] description]}];
+
+    if (error) *error = firstError;
+    return nil;
+}
+
+static NSArray<NSString *> *XTTranslateTexts(NSArray<NSString *> *texts,
+                                              BOOL (^isCancelled)(void),
+                                              void (^progress)(NSInteger, NSInteger),
+                                              NSInteger *failures,
+                                              NSError **error) {
+    NSMutableArray<NSString *> *out = [NSMutableArray arrayWithCapacity:texts.count];
+    NSInteger failed = 0;
+    NSInteger totalBatches = (NSInteger)((texts.count + XTTranslateBatchSize - 1) / XTTranslateBatchSize);
+    NSInteger batchIndex = 0;
+
+    for (NSUInteger offset = 0; offset < texts.count; offset += XTTranslateBatchSize) {
+        if (isCancelled && isCancelled()) {
+            if (error) *error = XTError(@"تم الإلغاء.");
+            if (failures) *failures = failed;
+            return nil;
+        }
+        NSRange range = NSMakeRange(offset, MIN(XTTranslateBatchSize, texts.count - offset));
+        NSArray *batch = [texts subarrayWithRange:range];
+        NSError *batchError = nil;
+        NSArray *translated = XTTranslateBatch(batch, isCancelled, &batchError);
+
+        if (isCancelled && isCancelled()) {
+            if (error) *error = XTError(@"تم الإلغاء.");
+            if (failures) *failures = failed;
+            return nil;
+        }
+
+        if (translated.count == batch.count) {
+            [out addObjectsFromArray:translated];
+        } else {
+            [out addObjectsFromArray:batch];
+            failed += (NSInteger)batch.count;
+            NSString *reason = batchError.localizedDescription ?: @"";
+            if ([reason containsString:@"مفتاح Groq"]) {
+                if (error) *error = batchError;
+                if (failures) *failures = failed;
+                return nil;
+            }
+            XTLog(@"translation batch failed: %@", reason);
+        }
+
+        batchIndex++;
+        if (progress) progress(batchIndex, totalBatches);
     }
-    dispatch_async(dispatch_get_main_queue(), ^{
-        gSubs = subs;
-        gItem = item;
-        gBusy = NO;
-        XTStatus(@"ترجم");
-        if (!subs.count) XTAlert(err ?: @"لا يوجد كلام أو الملف كبير");
-        else if (failed) XTAlert(@"تعذرت ترجمة بعض المقاطع، سيظهر النص الأصلي");
+
+    if (failures) *failures = failed;
+    return out;
+}
+
+#pragma mark - Player discovery
+
+@interface XTPlayerHit : NSObject
+@property (nonatomic, strong) AVPlayer *player;
+@property (nonatomic, strong) AVPlayerLayer *layer;
+@property (nonatomic, strong) UIWindow *window;
+@property (nonatomic, assign) CGFloat score;
+@end
+
+@implementation XTPlayerHit
+@end
+
+static NSArray<UIWindow *> *XTAllWindows(void) {
+    NSMutableArray<UIWindow *> *windows = [NSMutableArray array];
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class]) continue;
+        for (UIWindow *window in ((UIWindowScene *)scene).windows) {
+            if (!window.hidden && window.alpha > 0.01) [windows addObject:window];
+        }
+    }
+    return windows;
+}
+
+static UIWindow *XTActiveWindow(void) {
+    NSArray<UIWindow *> *windows = XTAllWindows();
+    for (UIWindow *window in windows) if (window.isKeyWindow) return window;
+    return windows.firstObject;
+}
+
+static BOOL XTLayerVisible(CALayer *layer, UIWindow *window) {
+    if (!layer || !window) return NO;
+    for (CALayer *current = layer; current; current = current.superlayer) {
+        if (current.hidden || current.opacity < 0.01) return NO;
+    }
+    CGRect rect = [layer convertRect:layer.bounds toLayer:window.layer];
+    if (!isfinite(rect.size.width) || !isfinite(rect.size.height)) return NO;
+    return rect.size.width > 1 && rect.size.height > 1 && CGRectIntersectsRect(rect, window.bounds);
+}
+
+static void XTScanLayers(CALayer *layer, UIWindow *window, XTPlayerHit **best) {
+    if ([layer isKindOfClass:AVPlayerLayer.class]) {
+        AVPlayerLayer *playerLayer = (AVPlayerLayer *)layer;
+        AVPlayer *player = playerLayer.player;
+        AVPlayerItem *item = player.currentItem;
+        if (player && player.status != AVPlayerStatusFailed && item) {
+            BOOL visible = XTLayerVisible(playerLayer, window);
+            CGRect rect = [playerLayer convertRect:playerLayer.bounds toLayer:window.layer];
+            BOOL intersects = CGRectIntersectsRect(rect, window.bounds);
+            CGFloat score = 0;
+            if (isfinite(rect.size.width) && isfinite(rect.size.height)) {
+                score = rect.size.width * rect.size.height;
+            }
+            if (visible) score += 1e9;
+            if (intersects) score += 1e7;
+            if (player.rate > 0) score += 1e8;
+            if (item.status == AVPlayerItemStatusReadyToPlay) score += 1e5;
+            score += window.windowLevel * 1e4;
+
+            if (!*best || score > (*best).score) {
+                XTPlayerHit *hit = [XTPlayerHit new];
+                hit.player = player;
+                hit.layer = playerLayer;
+                hit.window = window;
+                hit.score = score;
+                *best = hit;
+            }
+        }
+    }
+    for (CALayer *sub in layer.sublayers) XTScanLayers(sub, window, best);
+}
+
+static XTPlayerHit *XTFindPlayer(void) {
+    XTPlayerHit *best = nil;
+    for (UIWindow *window in XTAllWindows()) {
+        XTScanLayers(window.layer, window, &best);
+    }
+    return best;
+}
+
+#pragma mark - Overlay views
+
+@interface XTPaddedLabel : UILabel
+@end
+
+@implementation XTPaddedLabel
+- (void)drawTextInRect:(CGRect)rect {
+    [super drawTextInRect:UIEdgeInsetsInsetRect(rect, UIEdgeInsetsMake(6, 10, 6, 10))];
+}
+- (CGSize)intrinsicContentSize {
+    CGSize size = [super intrinsicContentSize];
+    return CGSizeMake(size.width + 20, size.height + 12);
+}
+- (CGSize)sizeThatFits:(CGSize)size {
+    CGSize fitted = [super sizeThatFits:CGSizeMake(MAX(1, size.width - 20), size.height)];
+    return CGSizeMake(fitted.width + 20, fitted.height + 12);
+}
+@end
+
+static UIButton *gButton;
+static XTPaddedLabel *gLabel;
+static UIActivityIndicatorView *gSpinner;
+static UIWindow *gHostWindow;
+static XTPlayerHit *gHit;
+static __weak AVPlayerItem *gItem;
+static NSArray<NSDictionary *> *gSubs;
+static XTState gState = XTStateIdle;
+static BOOL gDragging;
+static NSInteger gTickCount;
+
+#pragma mark - Status and alerts
+
+static void XTStatus(NSString *text) {
+    XTMain(^{
+        [gButton setTitle:text ?: @"" forState:UIControlStateNormal];
     });
 }
 
+static UIViewController *XTTopViewController(void) {
+    UIWindow *window = XTActiveWindow();
+    UIViewController *controller = window.rootViewController;
+    while (controller.presentedViewController) controller = controller.presentedViewController;
+    while ([controller isKindOfClass:UIAlertController.class] && controller.presentingViewController) {
+        controller = controller.presentingViewController;
+    }
+    return controller;
+}
+
+static void XTAlertAttempt(NSString *title, NSString *message,
+                           NSArray<UIAlertAction *> *actions, NSInteger attempt) {
+    XTMain(^{
+        UIViewController *controller = XTTopViewController();
+        if (!controller) {
+            if (attempt < 5) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{
+                    XTAlertAttempt(title, message, actions, attempt + 1);
+                });
+            } else {
+                XTLog(@"alert dropped (no view controller): %@", message);
+            }
+            return;
+        }
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
+                                                                       message:message
+                                                                preferredStyle:UIAlertControllerStyleAlert];
+        NSArray<UIAlertAction *> *finalActions = actions.count
+            ? actions
+            : @[[UIAlertAction actionWithTitle:@"حسناً" style:UIAlertActionStyleDefault handler:nil]];
+        for (UIAlertAction *action in finalActions) [alert addAction:action];
+        [controller presentViewController:alert animated:YES completion:nil];
+    });
+}
+
+static void XTAlert(NSString *title, NSString *message, NSArray<UIAlertAction *> *actions) {
+    XTAlertAttempt(title, message, actions, 0);
+}
+
+#pragma mark - Settings
+
+static void XTShowKeyAlert(void) {
+    XTMain(^{
+        UIViewController *controller = XTTopViewController();
+        if (!controller) return;
+        NSString *existing = XTKeychainGet();
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"مفتاح Groq"
+                                                                       message:@"أدخل المفتاح من console.groq.com/keys. يُحفظ في Keychain بأمان."
+                                                                preferredStyle:UIAlertControllerStyleAlert];
+        [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+            field.secureTextEntry = YES;
+            field.placeholder = @"gsk_...";
+            field.text = existing ?: @"";
+            field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+            field.autocorrectionType = UITextAutocorrectionTypeNo;
+        }];
+        __weak UIAlertController *weakAlert = alert;
+
+        [alert addAction:[UIAlertAction actionWithTitle:@"إلغاء" style:UIAlertActionStyleCancel handler:nil]];
+        if (existing.length) {
+            [alert addAction:[UIAlertAction actionWithTitle:@"حذف" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+                XTKeychainDelete();
+                XTAlert(@"XTranslate", @"تم حذف المفتاح.", nil);
+            }]];
+        }
+        [alert addAction:[UIAlertAction actionWithTitle:@"حفظ" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            UIAlertController *strongAlert = weakAlert;
+            if (!strongAlert) return;
+            NSString *key = XTNormalizeKey(strongAlert.textFields.firstObject.text);
+            if (!key.length) {
+                XTKeychainDelete();
+                XTAlert(@"XTranslate", @"تم حذف المفتاح.", nil);
+                return;
+            }
+            if (!XTKeychainSet(key)) {
+                XTAlert(@"XTranslate", @"تعذر حفظ المفتاح في Keychain.", nil);
+                return;
+            }
+            XTStatus(@"تحقق...");
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                NSError *validationError = nil;
+                BOOL valid = XTValidateKey(key, &validationError);
+                XTMain(^{
+                    if (gState == XTStateIdle) XTStatus(@"ترجم");
+                    if (valid) {
+                        XTAlert(@"XTranslate", @"تم حفظ المفتاح والتحقق منه بنجاح.", nil);
+                    } else {
+                        XTAlert(@"XTranslate", validationError.localizedDescription ?: @"تعذر التحقق من المفتاح.", @[
+                            [UIAlertAction actionWithTitle:@"تعديل المفتاح" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+                                XTShowKeyAlert();
+                            }],
+                            [UIAlertAction actionWithTitle:@"لاحقاً" style:UIAlertActionStyleCancel handler:nil]
+                        ]);
+                    }
+                });
+            });
+        }]];
+        [controller presentViewController:alert animated:YES completion:nil];
+    });
+}
+
+static void XTShowMenu(void) {
+    XTMain(^{
+        UIViewController *controller = XTTopViewController();
+        if (!controller) return;
+        UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"XTranslate"
+                                                                        message:nil
+                                                                 preferredStyle:UIAlertControllerStyleActionSheet];
+
+        [sheet addAction:[UIAlertAction actionWithTitle:@"تعيين / تغيير مفتاح Groq"
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *action) {
+            XTShowKeyAlert();
+        }]];
+
+        [sheet addAction:[UIAlertAction actionWithTitle:@"اختبار المفتاح"
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *action) {
+            NSString *key = XTKeychainGet();
+            if (!key.length) {
+                XTAlert(@"XTranslate", @"لا يوجد مفتاح محفوظ.", nil);
+                return;
+            }
+            XTStatus(@"تحقق...");
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                NSError *validationError = nil;
+                BOOL valid = XTValidateKey(key, &validationError);
+                XTMain(^{
+                    if (gState == XTStateIdle) XTStatus(@"ترجم");
+                    XTAlert(@"XTranslate", valid ? @"المفتاح صالح." :
+                           (validationError.localizedDescription ?: @"المفتاح غير صالح."), nil);
+                });
+            });
+        }]];
+
+        [sheet addAction:[UIAlertAction actionWithTitle:@"مسح الكاش"
+                                                  style:UIAlertActionStyleDestructive
+                                                handler:^(UIAlertAction *action) {
+            XTCacheClear();
+            XTAlert(@"XTranslate", @"تم مسح الكاش.", nil);
+        }]];
+
+        [sheet addAction:[UIAlertAction actionWithTitle:@"إعادة تعيين موضع الزر"
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *action) {
+            XTPlaceButtonDefault();
+        }]];
+
+        if (gState != XTStateIdle) {
+            [sheet addAction:[UIAlertAction actionWithTitle:@"إلغاء العملية"
+                                                      style:UIAlertActionStyleDestructive
+                                                    handler:^(UIAlertAction *action) {
+                XTCancelWork();
+            }]];
+        }
+
+        [sheet addAction:[UIAlertAction actionWithTitle:@"إغلاق"
+                                                  style:UIAlertActionStyleCancel
+                                                handler:nil]];
+
+        if (sheet.popoverPresentationController) {
+            sheet.popoverPresentationController.sourceView = gButton;
+            sheet.popoverPresentationController.sourceRect = gButton.bounds;
+        }
+        [controller presentViewController:sheet animated:YES completion:nil];
+    });
+}
+
+#pragma mark - Controller
+
 @interface XTController : NSObject
++ (instancetype)shared;
+- (void)start;
+- (void)onTap;
+- (void)onPan:(UIPanGestureRecognizer *)pan;
+- (void)onLongPress:(UILongPressGestureRecognizer *)press;
+- (void)tick;
+- (void)layoutLabel;
 @end
 
-@implementation XTController
-+ (instancetype)shared {
-    static XTController *c;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ c = [XTController new]; });
-    return c;
+static NSTimer *gTimer;
+
+static CGPoint XTClampCenter(CGPoint center, UIWindow *window, CGSize size) {
+    if (!window) return center;
+    CGFloat halfWidth = size.width / 2.0;
+    CGFloat halfHeight = size.height / 2.0;
+    UIEdgeInsets safe = window.safeAreaInsets;
+    CGFloat minX = safe.left + halfWidth + 8;
+    CGFloat maxX = window.bounds.size.width - safe.right - halfWidth - 8;
+    CGFloat minY = safe.top + halfHeight + 8;
+    CGFloat maxY = window.bounds.size.height - safe.bottom - halfHeight - 8;
+    if (maxX < minX) maxX = minX;
+    if (maxY < minY) maxY = minY;
+    center.x = MAX(minX, MIN(center.x, maxX));
+    center.y = MAX(minY, MIN(center.y, maxY));
+    return center;
 }
-- (void)tap {
-    if (gBusy) return;
-    if (![NSUserDefaults.standardUserDefaults stringForKey:@"XTGroqKey"].length) {
-        XTAlert(@"اضغط مطولاً على الزر وضع المفتاح");
-        return;
-    }
-    AVPlayerItem *item = XTPlayer().currentItem;
-    if (!item) { XTAlert(@"لم أجد مشغل فيديو"); return; }
-    NSURL *url = [item.asset isKindOfClass:AVURLAsset.class] ? ((AVURLAsset *)item.asset).URL : nil;
-    if (![url.scheme hasPrefix:@"http"]) {
-        XTAlert([NSString stringWithFormat:@"رابط غير مدعوم: %@ %@", NSStringFromClass(item.asset.class), url]);
-        return;
-    }
-    gBusy = YES;
-    gSubs = nil;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ XTRun(url, item); });
+
+static void XTPlaceButtonDefault(void) {
+    XTMain(^{
+        if (!gButton) return;
+        UIWindow *window = gHostWindow ?: XTActiveWindow();
+        if (!window) return;
+        CGSize size = CGSizeMake(104, 38);
+        gButton.bounds = CGRectMake(0, 0, size.width, size.height);
+        CGFloat x = window.safeAreaInsets.left + 16 + size.width / 2.0;
+        CGFloat y = window.safeAreaInsets.top + 16 + size.height / 2.0;
+        gButton.center = XTClampCenter(CGPointMake(x, y), window, size);
+        gSpinner.center = CGPointMake(CGRectGetMaxX(gButton.frame) + 14, CGRectGetMidY(gButton.frame));
+        [NSUserDefaults.standardUserDefaults removeObjectForKey:XTButtonCenterDefaults];
+    });
 }
-- (void)hold:(UILongPressGestureRecognizer *)g {
-    if (g.state != UIGestureRecognizerStateBegan) return;
-    UIViewController *vc = XTWindow().rootViewController;
-    while (vc.presentedViewController) vc = vc.presentedViewController;
-    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Groq API Key" message:nil preferredStyle:UIAlertControllerStyleAlert];
-    [a addTextFieldWithConfigurationHandler:^(UITextField *f) { f.secureTextEntry = YES; }];
-    __weak UIAlertController *weakAlert = a;
-    [a addAction:[UIAlertAction actionWithTitle:@"حفظ" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
-        NSString *k = [weakAlert.textFields.firstObject.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-        [NSUserDefaults.standardUserDefaults setObject:k forKey:@"XTGroqKey"];
-    }]];
-    [vc presentViewController:a animated:YES completion:nil];
-}
-- (void)tick {
-    UIWindow *w = XTWindow();
-    if (!w) return;
-    if (gButton.superview != w) { [w addSubview:gButton]; [w addSubview:gLabel]; }
-    [w bringSubviewToFront:gButton];
-    [w bringSubviewToFront:gLabel];
-    NSString *line = nil;
-    AVPlayer *p = gSubs.count ? XTPlayer() : nil;
-    if (p && p.currentItem == gItem) {
-        double now = CMTimeGetSeconds(p.currentTime);
-        for (NSDictionary *s in gSubs)
-            if (now >= [s[@"s"] doubleValue] && now <= [s[@"e"] doubleValue]) { line = s[@"t"]; break; }
-    }
-    gLabel.text = line;
-    gLabel.hidden = !line;
-    CGSize fit = [gLabel sizeThatFits:CGSizeMake(w.bounds.size.width - 60, CGFLOAT_MAX)];
-    CGFloat width = fit.width + 14;
-    CGFloat height = fit.height + 8;
-    gLabel.frame = CGRectMake((w.bounds.size.width - width) / 2, w.bounds.size.height - height - 110, width, height);
-}
-- (void)start {
+
+static void XTCreateOverlayIfNeeded(void) {
     if (gButton) return;
+    XTController *controller = [XTController shared];
+
     gButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    gButton.frame = CGRectMake(12, 120, 64, 36);
-    gButton.backgroundColor = [UIColor colorWithWhite:0 alpha:0.7];
+    gButton.bounds = CGRectMake(0, 0, 104, 38);
+    gButton.backgroundColor = [UIColor colorWithWhite:0 alpha:0.78];
     gButton.tintColor = UIColor.whiteColor;
-    gButton.layer.cornerRadius = 18;
+    gButton.layer.cornerRadius = 19;
+    gButton.clipsToBounds = YES;
+    gButton.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    gButton.titleLabel.adjustsFontSizeToFitWidth = YES;
+    gButton.titleLabel.minimumScaleFactor = 0.65;
     [gButton setTitle:@"ترجم" forState:UIControlStateNormal];
-    [gButton addTarget:self action:@selector(tap) forControlEvents:UIControlEventTouchUpInside];
-    [gButton addGestureRecognizer:[[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(hold:)]];
-    gLabel = [UILabel new];
+
+    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:controller
+                                                                         action:@selector(onTap)];
+    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:controller
+                                                                         action:@selector(onPan:)];
+    UILongPressGestureRecognizer *press = [[UILongPressGestureRecognizer alloc] initWithTarget:controller
+                                                                                       action:@selector(onLongPress:)];
+    pan.cancelsTouchesInView = NO;
+    press.minimumPressDuration = 0.55;
+    press.cancelsTouchesInView = YES;
+    [tap requireGestureRecognizerToFail:pan];
+    [tap requireGestureRecognizerToFail:press];
+    [gButton addGestureRecognizer:tap];
+    [gButton addGestureRecognizer:pan];
+    [gButton addGestureRecognizer:press];
+
+    gLabel = [XTPaddedLabel new];
     gLabel.numberOfLines = 0;
     gLabel.textAlignment = NSTextAlignmentCenter;
     gLabel.textColor = UIColor.whiteColor;
-    gLabel.backgroundColor = [UIColor colorWithWhite:0 alpha:0.55];
-    gLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
-    gLabel.layer.cornerRadius = 8;
+    gLabel.backgroundColor = [UIColor colorWithWhite:0 alpha:0.72];
+    gLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
+    gLabel.layer.cornerRadius = 10;
     gLabel.layer.masksToBounds = YES;
     gLabel.userInteractionEnabled = NO;
     gLabel.hidden = YES;
-    [NSTimer scheduledTimerWithTimeInterval:0.3 target:self selector:@selector(tick) userInfo:nil repeats:YES];
+
+    gSpinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+    gSpinner.color = UIColor.whiteColor;
+    gSpinner.hidesWhenStopped = YES;
 }
+
+static void XTEnsureOverlay(void) {
+    XTMain(^{
+        XTCreateOverlayIfNeeded();
+        UIWindow *host = gHit.window ?: XTActiveWindow();
+        if (!host) return;
+
+        if (gHostWindow != host) {
+            [gButton removeFromSuperview];
+            [gLabel removeFromSuperview];
+            [gSpinner removeFromSuperview];
+            gHostWindow = host;
+        }
+        if (!gButton.superview) [host addSubview:gButton];
+        if (!gLabel.superview) [host addSubview:gLabel];
+        if (!gSpinner.superview) [host addSubview:gSpinner];
+
+        if (gButton.bounds.size.width < 1) {
+            gButton.bounds = CGRectMake(0, 0, 104, 38);
+        }
+        if (!gDragging) {
+            NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:XTButtonCenterDefaults];
+            if (saved.length) {
+                gButton.center = XTClampCenter(CGPointFromString(saved), host, gButton.bounds.size);
+            } else {
+                CGFloat x = host.safeAreaInsets.left + 16 + gButton.bounds.size.width / 2.0;
+                CGFloat y = host.safeAreaInsets.top + 16 + gButton.bounds.size.height / 2.0;
+                gButton.center = XTClampCenter(CGPointMake(x, y), host, gButton.bounds.size);
+            }
+        }
+
+        CGFloat spinnerX = CGRectGetMaxX(gButton.frame) + 14;
+        if (spinnerX + 10 > host.bounds.size.width - host.safeAreaInsets.right) {
+            spinnerX = CGRectGetMinX(gButton.frame) - 14;
+        }
+        gSpinner.center = CGPointMake(spinnerX, CGRectGetMidY(gButton.frame));
+
+        UIViewController *root = host.rootViewController;
+        UIWindow *activeWindow = XTActiveWindow();
+        BOOL hasModal = root.presentedViewController != nil ||
+                        (activeWindow && activeWindow.rootViewController.presentedViewController != nil);
+        if (!hasModal) {
+            [host bringSubviewToFront:gLabel];
+            [host bringSubviewToFront:gSpinner];
+            [host bringSubviewToFront:gButton];
+        }
+    });
+}
+
+#pragma mark - Pipeline
+
+static void XTFinishFailure(NSError *error, int generation, NSString *tempDirectory) {
+    XTRemoveDirectory(tempDirectory);
+    XTMain(^{
+        if (gGeneration.load() != generation) return;
+        gState = XTStateIdle;
+        [gSpinner stopAnimating];
+        XTStatus(@"ترجم");
+        NSString *message = error.localizedDescription ?: @"حدث خطأ غير معروف.";
+        if ([message containsString:@"مفتاح Groq"]) {
+            XTAlert(@"XTranslate", message, @[
+                [UIAlertAction actionWithTitle:@"تعيين المفتاح" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+                    XTShowKeyAlert();
+                }],
+                [UIAlertAction actionWithTitle:@"إغلاق" style:UIAlertActionStyleCancel handler:nil]
+            ]);
+        } else {
+            XTAlert(@"XTranslate", message, nil);
+        }
+    });
+}
+
+static void XTFinishSuccess(NSArray<NSDictionary *> *subs,
+                            NSString *cacheKey,
+                            AVPlayerItem *item,
+                            int generation,
+                            NSInteger translationFailures,
+                            NSInteger failedChunks,
+                            NSString *tempDirectory) {
+    XTRemoveDirectory(tempDirectory);
+    XTMain(^{
+        if (gGeneration.load() != generation) return;
+        gState = XTStateIdle;
+        gSubs = subs;
+        gItem = item;
+        [gSpinner stopAnimating];
+        XTStatus(@"ترجم");
+
+        if (!subs.count) {
+            XTAlert(@"XTranslate", @"لم يُعثر على كلام في الفيديو.", nil);
+            return;
+        }
+        if (translationFailures > 0 || failedChunks > 0) {
+            NSMutableString *message = [NSMutableString string];
+            if (translationFailures > 0) {
+                [message appendFormat:@"تعذرت ترجمة %ld مقطعاً؛ سيظهر النص الأصلي. ", (long)translationFailures];
+            }
+            if (failedChunks > 0) {
+                [message appendFormat:@"تعذر استماع %ld جزء من الفيديو. ", (long)failedChunks];
+            }
+            XTAlert(@"XTranslate", message, nil);
+        }
+    });
+}
+
+static void XTProcessAsset(AVAsset *asset,
+                           AVPlayerItem *item,
+                           NSString *cacheKey,
+                           int generation) {
+    BOOL (^isCancelled)(void) = ^BOOL{
+        return gCancelRequested.load() || gGeneration.load() != generation;
+    };
+    NSString *tempDirectory = XTMakeTempDirectory();
+    NSError *error = nil;
+
+    dispatch_semaphore_t loadSemaphore = dispatch_semaphore_create(0);
+    [asset loadValuesAsynchronouslyForKeys:@[@"duration", @"tracks"]
+                         completionHandler:^{
+        dispatch_semaphore_signal(loadSemaphore);
+    }];
+    CFAbsoluteTime loadStarted = CFAbsoluteTimeGetCurrent();
+    while (YES) {
+        if (isCancelled()) {
+            error = XTError(@"تم الإلغاء.");
+            break;
+        }
+        long result = dispatch_semaphore_wait(loadSemaphore,
+            dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)));
+        if (result == 0) break;
+        if (CFAbsoluteTimeGetCurrent() - loadStarted > XTAssetLoadTimeout) {
+            error = XTError(@"انتهت مهلة تحميل الفيديو.");
+            break;
+        }
+    }
+
+    if (!error) {
+        for (NSString *key in @[@"duration", @"tracks"]) {
+            NSError *statusError = nil;
+            AVKeyValueStatus status = [asset statusOfValueForKey:key error:&statusError];
+            if (status == AVKeyValueStatusFailed) {
+                error = statusError ?: XTError(@"تعذر تحميل الفيديو.");
+                break;
+            }
+        }
+    }
+
+    if (error || isCancelled()) {
+        XTFinishFailure(error ?: XTError(@"تم الإلغاء."), generation, tempDirectory);
+        return;
+    }
+
+    double duration = CMTimeGetSeconds(asset.duration);
+    if (!isfinite(duration) || duration <= 0.01) {
+        XTFinishFailure(XTError(@"البث المباشر أو المدة غير المعروفة غير مدعوم."), generation, tempDirectory);
+        return;
+    }
+
+    XTMain(^{
+        if (gGeneration.load() == generation) gState = XTStateExtracting;
+    });
+    NSArray<XTChunk *> *chunks = XTExtractAudioChunks(asset, tempDirectory, &error, isCancelled, ^(double fraction) {
+        XTMain(^{
+            if (gGeneration.load() == generation && gState == XTStateExtracting) {
+                XTStatus([NSString stringWithFormat:@"استخراج %d%%", (int)(fraction * 100)]);
+            }
+        });
+    });
+    if (!chunks) {
+        XTFinishFailure(error ?: XTError(@"تعذر استخراج الصوت."), generation, tempDirectory);
+        return;
+    }
+
+    NSMutableArray<NSDictionary *> *allSegments = [NSMutableArray array];
+    NSInteger failedChunks = 0;
+
+    for (NSUInteger i = 0; i < chunks.count; i++) {
+        if (isCancelled()) {
+            XTFinishFailure(XTError(@"تم الإلغاء."), generation, tempDirectory);
+            return;
+        }
+        XTChunk *chunk = chunks[i];
+        XTMain(^{
+            if (gGeneration.load() == generation) {
+                gState = XTStateTranscribing;
+                XTStatus([NSString stringWithFormat:@"استماع %lu/%lu",
+                          (unsigned long)(i + 1), (unsigned long)chunks.count]);
+            }
+        });
+
+        NSError *chunkError = nil;
+        NSArray<NSDictionary *> *segments = XTTranscribeChunk(chunk.path, chunk.duration, isCancelled, &chunkError);
+        [[NSFileManager defaultManager] removeItemAtPath:chunk.path error:nil];
+        if (!segments) {
+            if (isCancelled()) {
+                XTFinishFailure(XTError(@"تم الإلغاء."), generation, tempDirectory);
+                return;
+            }
+            failedChunks++;
+            XTLog(@"chunk %lu transcription failed: %@", (unsigned long)i, chunkError.localizedDescription);
+            if (chunkError && [chunkError.localizedDescription containsString:@"مفتاح Groq"]) {
+                XTFinishFailure(chunkError, generation, tempDirectory);
+                return;
+            }
+            continue;
+        }
+
+        for (NSDictionary *segment in segments) {
+            double start = [segment[@"start"] doubleValue] + chunk.start;
+            double end = [segment[@"end"] doubleValue] + chunk.start;
+            if (!isfinite(start) || !isfinite(end)) continue;
+            if (end <= start) end = start + 0.2;
+            start = MAX(0.0, start);
+            end = MIN(duration, end);
+            if (end <= start) continue;
+            [allSegments addObject:@{
+                @"s": @(start),
+                @"e": @(end),
+                @"t": segment[@"text"] ?: @""
+            }];
+        }
+    }
+
+    if (!allSegments.count) {
+        NSString *message = failedChunks > 0 ? @"تعذر استماع الفيديو." : @"لم يُعثر على كلام في الفيديو.";
+        XTFinishFailure(XTError(message), generation, tempDirectory);
+        return;
+    }
+
+    [allSegments sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        double startA = [a[@"s"] doubleValue];
+        double startB = [b[@"s"] doubleValue];
+        if (startA < startB) return NSOrderedAscending;
+        if (startA > startB) return NSOrderedDescending;
+        return NSOrderedSame;
+    }];
+
+    NSMutableArray<NSString *> *texts = [NSMutableArray arrayWithCapacity:allSegments.count];
+    for (NSDictionary *segment in allSegments) [texts addObject:segment[@"t"]];
+
+    XTMain(^{
+        if (gGeneration.load() == generation) gState = XTStateTranslating;
+    });
+    NSInteger translationFailures = 0;
+    NSError *translationError = nil;
+    NSArray<NSString *> *translated = XTTranslateTexts(texts, isCancelled, ^(NSInteger current, NSInteger total) {
+        XTMain(^{
+            if (gGeneration.load() == generation) {
+                XTStatus([NSString stringWithFormat:@"ترجمة %ld/%ld", (long)current, (long)total]);
+            }
+        });
+    }, &translationFailures, &translationError);
+
+    if (!translated) {
+        XTFinishFailure(translationError ?: XTError(@"تعذرت الترجمة."), generation, tempDirectory);
+        return;
+    }
+
+    NSMutableArray<NSDictionary *> *subs = [NSMutableArray arrayWithCapacity:allSegments.count];
+    for (NSUInteger i = 0; i < allSegments.count; i++) {
+        NSDictionary *segment = allSegments[i];
+        NSString *text = i < translated.count ? translated[i] : segment[@"t"];
+        if (![text isKindOfClass:NSString.class] || !text.length) text = segment[@"t"];
+        [subs addObject:@{@"s": segment[@"s"], @"e": segment[@"e"], @"t": text ?: @""}];
+    }
+
+    if (cacheKey.length && failedChunks == 0 && translationFailures == 0) {
+        XTCacheSave(cacheKey, @{
+            @"v": XTCacheVersion,
+            @"subs": subs,
+            @"failedChunks": @(failedChunks),
+            @"translationFailures": @(translationFailures)
+        });
+    }
+
+    XTFinishSuccess(subs, cacheKey, item, generation, translationFailures, failedChunks, tempDirectory);
+}
+
+static void XTStartTranslation(void) {
+    XTMain(^{
+        if (gState != XTStateIdle) return;
+
+        NSString *key = XTKeychainGet();
+        if (!key.length) {
+            XTAlert(@"XTranslate", @"أدخل مفتاح Groq أولاً لبدء الترجمة.", @[
+                [UIAlertAction actionWithTitle:@"تعيين المفتاح" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+                    XTShowKeyAlert();
+                }],
+                [UIAlertAction actionWithTitle:@"إلغاء" style:UIAlertActionStyleCancel handler:nil]
+            ]);
+            return;
+        }
+
+        XTPlayerHit *hit = XTFindPlayer();
+        if (!hit || !hit.player.currentItem) {
+            XTAlert(@"XTranslate", @"لم أجد فيديو يعمل الآن. شغّل الفيديو ثم أعد المحاولة.", nil);
+            return;
+        }
+        AVPlayerItem *item = hit.player.currentItem;
+        AVAsset *asset = item.asset;
+        if (!asset) {
+            XTAlert(@"XTranslate", @"تعذر الوصول إلى الفيديو.", nil);
+            return;
+        }
+
+        gHit = hit;
+        gItem = item;
+        XTEnsureOverlay();
+
+        NSString *cacheKey = nil;
+        if ([asset isKindOfClass:AVURLAsset.class]) {
+            NSURL *url = ((AVURLAsset *)asset).URL;
+            if (url) {
+                NSURLComponents *components = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
+                components.query = nil;
+                components.fragment = nil;
+                NSString *stableURL = components.URL.absoluteString ?: url.absoluteString;
+                double duration = CMTimeGetSeconds(asset.duration);
+                if (isfinite(duration) && duration > 0) {
+                    cacheKey = XTSHA256([NSString stringWithFormat:@"%@|%.2f|%@", stableURL, duration, XTCacheVersion]);
+                }
+            }
+        }
+
+        if (cacheKey.length) {
+            NSDictionary *cached = XTCacheLoad(cacheKey);
+            NSArray *cachedSubs = cached[@"subs"];
+            if (cachedSubs.count) {
+                gSubs = cachedSubs;
+                gState = XTStateIdle;
+                [gSpinner stopAnimating];
+                XTStatus(@"ترجم");
+                XTLog(@"loaded %lu subtitles from cache", (unsigned long)cachedSubs.count);
+                return;
+            }
+        }
+
+        XTCleanTempDirectory();
+        gCancelRequested.store(false);
+        gGeneration.fetch_add(1);
+        int generation = gGeneration.load();
+        gState = XTStatePreparing;
+        gSubs = nil;
+        [gLabel setHidden:YES];
+        [gSpinner startAnimating];
+        XTStatus(@"تجهيز...");
+
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            XTProcessAsset(asset, item, cacheKey, generation);
+        });
+    });
+}
+
+static void XTCancelWork(void) {
+    XTMain(^{
+        if (gState == XTStateIdle) return;
+        gCancelRequested.store(true);
+        gGeneration.fetch_add(1);
+        gState = XTStateIdle;
+        [gSpinner stopAnimating];
+        XTStatus(@"ترجم");
+        gSubs = nil;
+        [gLabel setHidden:YES];
+        XTLog(@"work cancelled");
+    });
+}
+
+@implementation XTController
+
++ (instancetype)shared {
+    static XTController *controller;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ controller = [XTController new]; });
+    return controller;
+}
+
+- (void)start {
+    XTMain(^{
+        XTMigrateLegacyKey();
+        XTCreateOverlayIfNeeded();
+        XTEnsureOverlay();
+        if (!gTimer) {
+            gTimer = [NSTimer timerWithTimeInterval:0.1
+                                             target:self
+                                           selector:@selector(tick)
+                                           userInfo:nil
+                                            repeats:YES];
+            [[NSRunLoop mainRunLoop] addTimer:gTimer forMode:NSRunLoopCommonModes];
+        }
+    });
+}
+
+- (void)onTap {
+    XTStartTranslation();
+}
+
+- (void)onPan:(UIPanGestureRecognizer *)pan {
+    if (!gButton) return;
+    UIView *container = gButton.superview;
+    if (!container) {
+        gDragging = NO;
+        return;
+    }
+    if (pan.state == UIGestureRecognizerStateBegan) {
+        gDragging = YES;
+        [pan setTranslation:CGPointZero inView:container];
+    } else if (pan.state == UIGestureRecognizerStateChanged) {
+        CGPoint translation = [pan translationInView:container];
+        UIWindow *window = gButton.window ?: gHostWindow;
+        CGPoint center = CGPointMake(gButton.center.x + translation.x,
+                                     gButton.center.y + translation.y);
+        if (window) gButton.center = XTClampCenter(center, window, gButton.bounds.size);
+        gSpinner.center = CGPointMake(CGRectGetMaxX(gButton.frame) + 14, CGRectGetMidY(gButton.frame));
+        [pan setTranslation:CGPointZero inView:container];
+    } else if (pan.state == UIGestureRecognizerStateEnded ||
+               pan.state == UIGestureRecognizerStateCancelled) {
+        gDragging = NO;
+        [NSUserDefaults.standardUserDefaults setObject:NSStringFromCGPoint(gButton.center)
+                                               forKey:XTButtonCenterDefaults];
+    }
+}
+
+- (void)onLongPress:(UILongPressGestureRecognizer *)press {
+    if (press.state == UIGestureRecognizerStateBegan) XTShowMenu();
+}
+
+- (void)layoutLabel {
+    if (!gHit || !gHostWindow || gLabel.hidden) return;
+    CGRect videoRect = [gHit.layer convertRect:gHit.layer.bounds toLayer:gHostWindow.layer];
+    if (!isfinite(videoRect.size.width) || !isfinite(videoRect.size.height) ||
+        videoRect.size.width < 2 || videoRect.size.height < 2) {
+        videoRect = gHostWindow.bounds;
+    }
+
+    CGFloat maxWidth = MIN(videoRect.size.width - 24, gHostWindow.bounds.size.width - 24);
+    if (maxWidth < 120) maxWidth = 120;
+    CGSize fit = [gLabel sizeThatFits:CGSizeMake(maxWidth, CGFLOAT_MAX)];
+
+    UIEdgeInsets safe = gHostWindow.safeAreaInsets;
+    CGFloat x = CGRectGetMidX(videoRect) - fit.width / 2.0;
+    CGFloat y = CGRectGetMaxY(videoRect) - fit.height - 16;
+    CGFloat minX = safe.left + 8;
+    CGFloat maxX = gHostWindow.bounds.size.width - safe.right - fit.width - 8;
+    CGFloat minY = safe.top + 8;
+    CGFloat maxY = gHostWindow.bounds.size.height - safe.bottom - fit.height - 8;
+    if (maxX < minX) maxX = minX;
+    if (maxY < minY) maxY = minY;
+    x = MAX(minX, MIN(x, maxX));
+    y = MAX(minY, MIN(y, maxY));
+    gLabel.frame = CGRectMake(x, y, fit.width, fit.height);
+}
+
+- (void)tick {
+    gTickCount++;
+    if (gTickCount % 5 == 0) {
+        XTPlayerHit *hit = XTFindPlayer();
+        if (hit) {
+            AVPlayerItem *currentItem = hit.player.currentItem;
+            if (!gHit || gHit.player != hit.player || gItem != currentItem) {
+                gHit = hit;
+                gItem = currentItem;
+                gSubs = nil;
+                gLabel.hidden = YES;
+            } else {
+                gHit = hit;
+            }
+        } else {
+            gHit = nil;
+            gItem = nil;
+            gLabel.hidden = YES;
+        }
+        XTEnsureOverlay();
+    }
+
+    if (!gSubs.count || !gHit || !gItem || gHit.player.currentItem != gItem) {
+        gLabel.hidden = YES;
+        return;
+    }
+
+    double now = CMTimeGetSeconds(gHit.player.currentTime);
+    if (!isfinite(now)) {
+        gLabel.hidden = YES;
+        return;
+    }
+
+    NSString *text = nil;
+    NSUInteger low = 0;
+    NSUInteger high = gSubs.count;
+    while (low < high) {
+        NSUInteger mid = low + (high - low) / 2;
+        NSDictionary *sub = gSubs[mid];
+        double start = [sub[@"s"] doubleValue];
+        double end = [sub[@"e"] doubleValue];
+        if (now < start) {
+            high = mid;
+        } else if (now > end) {
+            low = mid + 1;
+        } else {
+            text = sub[@"t"];
+            break;
+        }
+    }
+
+    if (![text isKindOfClass:NSString.class] || !text.length) {
+        gLabel.hidden = YES;
+        return;
+    }
+
+    if (![gLabel.text isEqualToString:text]) {
+        gLabel.text = text;
+        CGRect videoRect = [gHit.layer convertRect:gHit.layer.bounds toLayer:gHostWindow.layer];
+        CGFloat videoHeight = videoRect.size.height;
+        CGFloat fontSize = videoHeight > 380 ? 20 : (videoHeight > 220 ? 17 : 15);
+        gLabel.font = [UIFont systemFontOfSize:fontSize weight:UIFontWeightSemibold];
+    }
+    gLabel.hidden = NO;
+    [self layoutLabel];
+}
+
 @end
 
 %ctor {
-    [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[XTController shared] start];
+    });
+    [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidBecomeActiveNotification
+                                                     object:nil
+                                                      queue:NSOperationQueue.mainQueue
+                                                 usingBlock:^(NSNotification *note) {
         [[XTController shared] start];
     }];
 }
