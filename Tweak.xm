@@ -1047,6 +1047,7 @@ static NSArray<NSString *> *XTTranslateTexts(NSArray<NSString *> *texts,
 @property (nonatomic, strong) AVPlayerLayer *layer;
 @property (nonatomic, strong) UIWindow *window;
 @property (nonatomic, assign) CGFloat score;
+@property (nonatomic, assign) BOOL inPresented;
 @end
 
 @implementation XTPlayerHit
@@ -1081,6 +1082,14 @@ static BOOL XTLayerVisible(CALayer *layer, UIWindow *window) {
     return rect.size.width > 1 && rect.size.height > 1 && CGRectIntersectsRect(rect, window.bounds);
 }
 
+static BOOL XTLayerInsideView(CALayer *layer, UIView *view) {
+    if (!layer || !view) return NO;
+    for (CALayer *current = layer; current; current = current.superlayer) {
+        if (current == view.layer) return YES;
+    }
+    return NO;
+}
+
 static void XTScanLayers(CALayer *layer, UIWindow *window, XTPlayerHit **best) {
     if ([layer isKindOfClass:AVPlayerLayer.class]) {
         AVPlayerLayer *playerLayer = (AVPlayerLayer *)layer;
@@ -1088,6 +1097,8 @@ static void XTScanLayers(CALayer *layer, UIWindow *window, XTPlayerHit **best) {
         AVPlayerItem *item = player.currentItem;
         if (player && player.status != AVPlayerStatusFailed && item) {
             BOOL visible = XTLayerVisible(playerLayer, window);
+            UIViewController *presented = window.rootViewController.presentedViewController;
+            BOOL inPresented = presented && XTLayerInsideView(playerLayer, presented.view);
             CGRect rect = [playerLayer convertRect:playerLayer.bounds toLayer:window.layer];
             BOOL intersects = CGRectIntersectsRect(rect, window.bounds);
             CGFloat score = 0;
@@ -1097,7 +1108,8 @@ static void XTScanLayers(CALayer *layer, UIWindow *window, XTPlayerHit **best) {
             CGFloat windowArea = window.bounds.size.width * window.bounds.size.height;
             if (windowArea > 0 && score > windowArea * 0.5) score += 2e8;
             if (visible) score += 1e9;
-            if (window.isKeyWindow) score += 1e6;
+            if (inPresented) score += 2e9;
+            if (window.isKeyWindow) score += 5e8;
             if (window.windowLevel > UIWindowLevelNormal) score += 5e8;
             if (intersects) score += 1e7;
             if (player.rate > 0) score += 1e8;
@@ -1110,6 +1122,7 @@ static void XTScanLayers(CALayer *layer, UIWindow *window, XTPlayerHit **best) {
                 hit.layer = playerLayer;
                 hit.window = window;
                 hit.score = score;
+                hit.inPresented = inPresented;
                 *best = hit;
             }
         }
@@ -1563,7 +1576,12 @@ static void XTFinishFailure(NSError *error, int generation, NSString *tempDirect
                 [UIAlertAction actionWithTitle:@"إغلاق" style:UIAlertActionStyleCancel handler:nil]
             ]);
         } else {
-            XTAlert(@"XTranslate", message, nil);
+            XTAlert(@"XTranslate", message, @[
+                [UIAlertAction actionWithTitle:@"نسخ التفاصيل" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+                    UIPasteboard.generalPasteboard.string = message;
+                }],
+                [UIAlertAction actionWithTitle:@"حسناً" style:UIAlertActionStyleCancel handler:nil]
+            ]);
         }
     });
 }
@@ -1682,6 +1700,7 @@ static NSURL *XTAudioPlaylistURL(NSString *playlist, NSURL *baseURL) {
 }
 
 static NSString *XTFetchText(NSURL *url,
+                             NSDictionary<NSString *, NSString *> *extraHeaders,
                              BOOL (^isCancelled)(void),
                              NSError **error) {
     if (!url) return nil;
@@ -1690,6 +1709,11 @@ static NSString *XTFetchText(NSURL *url,
     request.timeoutInterval = 15.0;
     [request setValue:@"Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148"
     forHTTPHeaderField:@"User-Agent"];
+    [request setValue:@"application/vnd.apple.mpegurl,application/x-mpegURL,*/*"
+    forHTTPHeaderField:@"Accept"];
+    for (NSString *key in extraHeaders) {
+        if (extraHeaders[key].length) [request setValue:extraHeaders[key] forHTTPHeaderField:key];
+    }
     NSArray<NSHTTPCookie *> *cookies = [NSHTTPCookieStorage.sharedHTTPCookieStorage cookiesForURL:url];
     if (cookies.count) {
         NSDictionary<NSString *, NSString *> *headers = [NSHTTPCookie requestHeaderFieldsWithCookies:cookies];
@@ -1736,8 +1760,13 @@ static NSString *XTFetchText(NSURL *url,
             return nil;
         }
     }
-    if (!data.length) return nil;
-    return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    if (!data.length) {
+        if (error) *error = XTError(@"قائمة HLS فارغة.");
+        return nil;
+    }
+    NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    if (!text.length && error) *error = XTError(@"تعذر قراءة قائمة HLS.");
+    return text;
 }
 
 static AVAsset *XTResolveAudioAsset(AVAsset *asset,
@@ -1758,13 +1787,37 @@ static AVAsset *XTResolveAudioAsset(AVAsset *asset,
         if (logURL && ![candidates containsObject:logURL]) [candidates addObject:logURL];
     }
 
+    NSError *lastError = nil;
+    XTLog(@"audio resolve candidates: %lu", (unsigned long)candidates.count);
+    for (NSURL *candidate in candidates) XTLog(@"  candidate: %@", candidate.absoluteString);
     for (NSURL *candidate in candidates) {
         if (isCancelled && isCancelled()) break;
-        NSString *playlist = XTFetchText(candidate, isCancelled, nil);
-        if (!playlist.length || ![playlist containsString:@"#EXTM3U"]) continue;
+        NSError *fetchError = nil;
+        NSString *playlist = XTFetchText(candidate, nil, isCancelled, &fetchError);
+        if (!playlist.length) {
+            NSDictionary *retryHeaders = @{
+                @"Referer": @"https://x.com/",
+                @"Origin": @"https://x.com"
+            };
+            NSError *retryError = nil;
+            playlist = XTFetchText(candidate, retryHeaders, isCancelled, &retryError);
+            if (playlist.length) fetchError = nil; else fetchError = retryError ?: fetchError;
+        }
+        if (!playlist.length) {
+            XTLog(@"playlist fetch failed for %@: %@", candidate.absoluteString,
+                  fetchError.localizedDescription);
+            lastError = fetchError ?: XTError(@"تعذر تحميل قائمة HLS.");
+            continue;
+        }
+        if (![playlist containsString:@"#EXTM3U"]) {
+            XTLog(@"candidate is not an HLS playlist: %@", candidate.absoluteString);
+            lastError = XTError(@"المصدر ليس قائمة HLS صالحة.");
+            continue;
+        }
         NSURL *audioURL = XTAudioPlaylistURL(playlist, candidate);
         if (!audioURL) {
             XTLog(@"no separate audio rendition in %@", candidate.absoluteString);
+            lastError = XTError(@"قائمة HLS لا تحتوي على مسار صوت منفصل.");
             continue;
         }
         XTLog(@"resolved audio playlist: %@", audioURL.absoluteString);
@@ -1781,15 +1834,17 @@ static AVAsset *XTResolveAudioAsset(AVAsset *asset,
         NSError *loadError = nil;
         if (!XTLoadAssetKeys(audioAsset, @[@"tracks", @"duration"], isCancelled, &loadError)) {
             XTLog(@"audio playlist load failed: %@", loadError.localizedDescription);
+            lastError = loadError;
             continue;
         }
         NSUInteger audioTracks = [audioAsset tracksWithMediaType:AVMediaTypeAudio].count;
         XTLog(@"audio playlist tracks=%lu duration=%.2f",
               (unsigned long)audioTracks, CMTimeGetSeconds(audioAsset.duration));
         if (audioTracks) return audioAsset;
+        lastError = XTError(@"قائمة الصوت لا تحتوي على مسار صوتي.");
     }
 
-    if (error) *error = XTError(@"لم أجد مساراً صوتياً لهذا الفيديو. قد يكون صامتاً أو محمياً.");
+    if (error) *error = lastError ?: XTError(@"لم أجد مساراً صوتياً لهذا الفيديو. قد يكون صامتاً أو محمياً.");
     return nil;
 }
 
@@ -1801,49 +1856,66 @@ static NSString *XTExportAudioToM4A(AVAsset *asset,
         if (error) *error = XTError(@"لا يوجد فيديو.");
         return nil;
     }
-    NSString *path = [directory stringByAppendingPathComponent:@"audio-export.m4a"];
-    [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
-    AVAssetExportSession *session = [[AVAssetExportSession alloc] initWithAsset:asset
-                                                                   presetName:AVAssetExportPresetAppleM4A];
-    if (!session) {
-        if (error) *error = XTError(@"تعذر إعداد تصدير الصوت.");
-        return nil;
-    }
-    session.outputURL = [NSURL fileURLWithPath:path];
-    session.outputFileType = AVFileTypeAppleM4A;
-    session.shouldOptimizeForNetworkUse = YES;
-
-    dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
-    [session exportAsynchronouslyWithCompletionHandler:^{
-        dispatch_semaphore_signal(semaphore);
-    }];
-
-    CFAbsoluteTime startedAt = CFAbsoluteTimeGetCurrent();
-    while (YES) {
+    NSArray<NSDictionary *> *attempts = @[
+        @{@"preset": AVAssetExportPresetAppleM4A,
+          @"file": @"audio-export.m4a",
+          @"type": AVFileTypeAppleM4A},
+        @{@"preset": AVAssetExportPresetPassthrough,
+          @"file": @"audio-export.mp4",
+          @"type": AVFileTypeMPEG4}
+    ];
+    NSError *lastError = nil;
+    for (NSDictionary *attempt in attempts) {
         if (isCancelled && isCancelled()) {
-            [session cancelExport];
             if (error) *error = XTError(@"تم الإلغاء.");
             return nil;
         }
-        long result = dispatch_semaphore_wait(semaphore,
-            dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)));
-        if (result == 0) break;
-        double progress = session.progress;
-        if (progress > 0.01) {
-            XTStatus([NSString stringWithFormat:@"تصدير %d%%", (int)(progress * 100)]);
-        }
-        if (CFAbsoluteTimeGetCurrent() - startedAt > XTExtractTimeout) {
-            [session cancelExport];
-            if (error) *error = XTError(@"انتهت مهلة تصدير الصوت.");
-            return nil;
-        }
-    }
-    if (session.status != AVAssetExportSessionStatusCompleted) {
-        if (error) *error = session.error ?: XTError(@"تعذر تصدير الصوت.");
+        NSString *path = [directory stringByAppendingPathComponent:attempt[@"file"]];
         [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
-        return nil;
+        XTLog(@"export attempt: %@", attempt[@"preset"]);
+        AVAssetExportSession *session = [[AVAssetExportSession alloc] initWithAsset:asset
+                                                                       presetName:attempt[@"preset"]];
+        if (!session) {
+            lastError = XTError(@"تعذر إعداد تصدير الصوت.");
+            continue;
+        }
+        session.outputURL = [NSURL fileURLWithPath:path];
+        session.outputFileType = attempt[@"type"];
+        session.shouldOptimizeForNetworkUse = YES;
+
+        dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
+        [session exportAsynchronouslyWithCompletionHandler:^{
+            dispatch_semaphore_signal(semaphore);
+        }];
+
+        CFAbsoluteTime startedAt = CFAbsoluteTimeGetCurrent();
+        while (YES) {
+            if (isCancelled && isCancelled()) {
+                [session cancelExport];
+                if (error) *error = XTError(@"تم الإلغاء.");
+                return nil;
+            }
+            long result = dispatch_semaphore_wait(semaphore,
+                dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)));
+            if (result == 0) break;
+            double progress = session.progress;
+            if (progress > 0.01) {
+                XTStatus([NSString stringWithFormat:@"تصدير %d%%", (int)(progress * 100)]);
+            }
+            if (CFAbsoluteTimeGetCurrent() - startedAt > XTExtractTimeout) {
+                [session cancelExport];
+                lastError = XTError(@"انتهت مهلة تصدير الصوت.");
+                break;
+            }
+        }
+        if (session.status == AVAssetExportSessionStatusCompleted) return path;
+        if (!lastError || session.status != AVAssetExportSessionStatusCancelled) {
+            lastError = session.error ?: XTError(@"تعذر تصدير الصوت.");
+        }
+        [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
     }
-    return path;
+    if (error) *error = lastError ?: XTError(@"تعذر تصدير الصوت.");
+    return nil;
 }
 
 static BOOL XTIsHLSAsset(AVAsset *asset) {
@@ -1887,6 +1959,7 @@ static void XTProcessAsset(AVAsset *asset,
     AVAsset *extractionAsset = asset;
     BOOL hasDirectAudio = [asset tracksWithMediaType:AVMediaTypeAudio].count > 0;
     NSError *audioResolveError = nil;
+    NSError *exportError = nil;
     if (!hasDirectAudio) {
         XTLog(@"asset has no exposed audio track; trying a separate HLS audio rendition");
         XTMain(^{
@@ -1940,7 +2013,6 @@ static void XTProcessAsset(AVAsset *asset,
         AVAsset *exportAsset = resolvedAudioAsset ?: asset;
         XTLog(@"trying AVAssetExportSession for audio (%@)", NSStringFromClass(exportAsset.class));
         XTStatus(@"تصدير الصوت...");
-        NSError *exportError = nil;
         NSString *m4aPath = XTExportAudioToM4A(exportAsset, tempDirectory, isCancelled, &exportError);
         if (m4aPath) {
             AVURLAsset *localAsset = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:m4aPath] options:nil];
@@ -1955,8 +2027,33 @@ static void XTProcessAsset(AVAsset *asset,
         }
     }
     if (!chunks) {
-        if (!hasDirectAudio && !resolvedAudioAsset && audioResolveError) error = audioResolveError;
-        XTFinishFailure(error ?: XTError(@"تعذر استخراج الصوت."), generation, tempDirectory);
+        NSMutableString *details = [NSMutableString string];
+        [details appendFormat:@"HLS: %@\n", hls ? @"نعم" : @"لا"];
+        [details appendFormat:@"مسارات الصوت: %lu\n",
+            (unsigned long)[asset tracksWithMediaType:AVMediaTypeAudio].count];
+        [details appendFormat:@"محمي: %@\n", asset.hasProtectedContent ? @"نعم" : @"لا"];
+        [details appendFormat:@"مسار منفصل: %@\n", resolvedAudioAsset ? @"نعم" : @"لا"];
+        NSInteger itemAudioTracks = 0;
+        for (AVPlayerItemTrack *track in item.tracks) {
+            if ([track.assetTrack.mediaType isEqualToString:AVMediaTypeAudio]) itemAudioTracks++;
+        }
+        [details appendFormat:@"مسارات العنصر: %ld\n", (long)itemAudioTracks];
+        if ([asset isKindOfClass:AVURLAsset.class]) {
+            NSURL *sourceURL = ((AVURLAsset *)asset).URL;
+            NSString *host = sourceURL.host ?: @"";
+            NSString *file = sourceURL.lastPathComponent ?: @"";
+            [details appendFormat:@"المصدر: %@/%@\n", host, file];
+        }
+        NSString *resolveMessage = audioResolveError.localizedDescription;
+        if (resolveMessage.length) [details appendFormat:@"سبب: %@\n", resolveMessage];
+        NSString *exportMessage = exportError.localizedDescription;
+        if (exportMessage.length) [details appendFormat:@"تصدير: %@\n", exportMessage];
+        NSString *genericMessage = error.localizedDescription;
+        if (genericMessage.length && error != audioResolveError && error != exportError) {
+            [details appendFormat:@"خطأ: %@\n", genericMessage];
+        }
+        NSString *message = [NSString stringWithFormat:@"لم أستطع قراءة صوت هذا الفيديو.\n%@", details];
+        XTFinishFailure(XTError(message), generation, tempDirectory);
         return;
     }
 
@@ -2274,15 +2371,17 @@ static void XTCancelWork(void) {
                 gSubs = nil;
                 gLabel.hidden = YES;
                 AVAsset *asset = currentItem.asset;
-                XTLog(@"selected player layer=%@ window=%@ level=%.0f rate=%.2f itemStatus=%ld asset=%@ url=%@ audioTracks=%lu",
+                XTLog(@"selected player layer=%@ window=%@ level=%.0f rate=%.2f presented=%d itemStatus=%ld asset=%@ url=%@ audioTracks=%lu protected=%d",
                       NSStringFromClass(hit.layer.class),
                       NSStringFromClass(hit.window.class),
                       hit.window.windowLevel,
                       hit.player.rate,
+                      hit.inPresented,
                       (long)currentItem.status,
                       NSStringFromClass(asset.class),
                       [asset isKindOfClass:AVURLAsset.class] ? ((AVURLAsset *)asset).URL : nil,
-                      (unsigned long)[asset tracksWithMediaType:AVMediaTypeAudio].count);
+                      (unsigned long)[asset tracksWithMediaType:AVMediaTypeAudio].count,
+                      asset.hasProtectedContent);
             } else {
                 gHit = hit;
             }
