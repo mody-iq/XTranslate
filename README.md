@@ -32,6 +32,7 @@ Arabic subtitles for videos inside the X (Twitter) app, without leaving the app.
 
 - Audio is decoded from the same `AVAsset` that X is playing, using `AVAssetReader` (mono, 16 kHz, 16-bit PCM WAV). This avoids re-downloading video, inherits X's headers/cookies, and works with HLS/TS without a manual playlist parser.
 - If X exposes the audio as a separate HLS rendition (`#EXT-X-MEDIA:TYPE=AUDIO`), the tweak resolves the audio playlist and reads that asset instead. This covers the common X case where the video variant has no audio track of its own.
+- If the player exposes an audio track that the asset does not list (common with X HLS), the tweak reads the player's own `AVPlayerItemTrack` directly. It also tries the media playlist itself and each muxed `#EXT-X-STREAM-INF` variant when the source is a master playlist.
 - If the stream cannot be read in place (common with HLS), the tweak exports the audio to a local M4A with `AVAssetExportSession`, then reads that local file. The button shows `تصدير` during this step.
 - The button and subtitles use `AVPlayerLayer.videoRect`, so they stay inside the actual video image, not the letterbox bars. The button is always available; it sits at the top-right of the screen until a player is detected, then moves inside the video image.
 - Audio is split into ~8-minute WAV chunks (about 15 MB each), which stay below Groq's 25 MB free-tier limit.

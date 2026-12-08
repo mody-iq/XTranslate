@@ -290,6 +290,7 @@ static XTChunk *XTWriteChunk(NSMutableData *pcm,
 // chunks. This works for MP4, HLS, TS and local files, and inherits the headers
 // and cookies that AVFoundation already used for the player.
 static NSArray<XTChunk *> *XTExtractAudioChunks(AVAsset *asset,
+                                                AVAssetTrack *audioTrackOverride,
                                                 NSString *directory,
                                                 NSError **error,
                                                 BOOL (^isCancelled)(void),
@@ -303,20 +304,26 @@ static NSArray<XTChunk *> *XTExtractAudioChunks(AVAsset *asset,
         return nil;
     }
 
-    AVAssetTrack *audioTrack = [asset tracksWithMediaType:AVMediaTypeAudio].firstObject;
+    AVAssetTrack *audioTrack = audioTrackOverride ?: [asset tracksWithMediaType:AVMediaTypeAudio].firstObject;
     if (!audioTrack) {
         if (error) *error = XTError(@"هذا الفيديو لا يحتوي على مسار صوتي.");
         return nil;
     }
+    AVAsset *readerAsset = audioTrack.asset ?: asset;
+    if (readerAsset.hasProtectedContent) {
+        if (error) *error = XTError(@"هذا المحتوى محمي (DRM) ولا يمكن استخراج صوته.");
+        return nil;
+    }
 
-    double duration = CMTimeGetSeconds(asset.duration);
-    if (isnan(duration) || isinf(duration) || duration <= 0.01) {
+    double duration = CMTimeGetSeconds(readerAsset.duration);
+    if (!isfinite(duration) || duration <= 0.01) duration = CMTimeGetSeconds(asset.duration);
+    if (!isfinite(duration) || duration <= 0.01) {
         if (error) *error = XTError(@"البث المباشر أو المدة غير المعروفة غير مدعوم. استخدم فيديو مسجلاً.");
         return nil;
     }
 
     NSError *readerError = nil;
-    AVAssetReader *reader = [[AVAssetReader alloc] initWithAsset:asset error:&readerError];
+    AVAssetReader *reader = [[AVAssetReader alloc] initWithAsset:readerAsset error:&readerError];
     if (!reader) {
         if (error) *error = readerError ?: XTError(@"تعذر قراءة الفيديو.");
         return nil;
@@ -1699,6 +1706,26 @@ static NSURL *XTAudioPlaylistURL(NSString *playlist, NSURL *baseURL) {
     return best;
 }
 
+static NSArray<NSURL *> *XTVariantPlaylistURLs(NSString *playlist, NSURL *baseURL) {
+    NSMutableArray<NSURL *> *urls = [NSMutableArray array];
+    BOOL expectingURI = NO;
+    NSArray<NSString *> *lines = [playlist componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet];
+    for (NSString *rawLine in lines) {
+        NSString *line = [rawLine stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+        if (!line.length) continue;
+        if ([line hasPrefix:@"#EXT-X-STREAM-INF:"]) {
+            expectingURI = YES;
+            continue;
+        }
+        if ([line hasPrefix:@"#"]) continue;
+        if (!expectingURI) continue;
+        NSURL *url = [NSURL URLWithString:line relativeToURL:baseURL].absoluteURL;
+        if (url && ![urls containsObject:url]) [urls addObject:url];
+        expectingURI = NO;
+    }
+    return urls;
+}
+
 static NSString *XTFetchText(NSURL *url,
                              NSDictionary<NSString *, NSString *> *extraHeaders,
                              BOOL (^isCancelled)(void),
@@ -1816,8 +1843,60 @@ static AVAsset *XTResolveAudioAsset(AVAsset *asset,
         }
         NSURL *audioURL = XTAudioPlaylistURL(playlist, candidate);
         if (!audioURL) {
-            XTLog(@"no separate audio rendition in %@", candidate.absoluteString);
-            lastError = XTError(@"قائمة HLS لا تحتوي على مسار صوت منفصل.");
+            if ([playlist containsString:@"#EXTINF"]) {
+                NSMutableDictionary *mediaOptions = [@{
+                    AVURLAssetPreferPreciseDurationAndTimingKey: @YES
+                } mutableCopy];
+                NSArray<NSHTTPCookie *> *mediaCookies =
+                    [NSHTTPCookieStorage.sharedHTTPCookieStorage cookiesForURL:candidate];
+                if (mediaCookies.count) mediaOptions[AVURLAssetHTTPCookiesKey] = mediaCookies;
+                mediaOptions[AVURLAssetHTTPUserAgentKey] =
+                    @"Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148";
+                AVURLAsset *mediaAsset = [AVURLAsset URLAssetWithURL:candidate options:mediaOptions];
+                NSError *mediaError = nil;
+                if (XTLoadAssetKeys(mediaAsset, @[@"tracks", @"duration"], isCancelled, &mediaError)) {
+                    NSUInteger mediaAudio = [mediaAsset tracksWithMediaType:AVMediaTypeAudio].count;
+                    XTLog(@"media playlist audio=%lu duration=%.2f url=%@",
+                          (unsigned long)mediaAudio, CMTimeGetSeconds(mediaAsset.duration),
+                          candidate.absoluteString);
+                    if (mediaAudio) return mediaAsset;
+                } else {
+                    XTLog(@"media playlist load failed: %@", mediaError.localizedDescription);
+                    lastError = mediaError;
+                }
+            }
+            NSArray<NSURL *> *variants = XTVariantPlaylistURLs(playlist, candidate);
+            if (variants.count) {
+                XTLog(@"no separate audio; trying %lu muxed HLS variants", (unsigned long)variants.count);
+                for (NSURL *variantURL in [variants reverseObjectEnumerator]) {
+                    if (isCancelled && isCancelled()) break;
+                    NSMutableDictionary *variantOptions = [@{
+                        AVURLAssetPreferPreciseDurationAndTimingKey: @YES
+                    } mutableCopy];
+                    NSArray<NSHTTPCookie *> *variantCookies =
+                        [NSHTTPCookieStorage.sharedHTTPCookieStorage cookiesForURL:variantURL];
+                    if (variantCookies.count) variantOptions[AVURLAssetHTTPCookiesKey] = variantCookies;
+                    variantOptions[AVURLAssetHTTPUserAgentKey] =
+                        @"Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148";
+                    AVURLAsset *variant = [AVURLAsset URLAssetWithURL:variantURL options:variantOptions];
+                    NSError *variantError = nil;
+                    if (!XTLoadAssetKeys(variant, @[@"tracks", @"duration"], isCancelled, &variantError)) {
+                        XTLog(@"variant load failed: %@ (%@)", variantURL.absoluteString,
+                              variantError.localizedDescription);
+                        lastError = variantError;
+                        continue;
+                    }
+                    NSUInteger variantAudio = [variant tracksWithMediaType:AVMediaTypeAudio].count;
+                    XTLog(@"variant audio=%lu duration=%.2f url=%@",
+                          (unsigned long)variantAudio, CMTimeGetSeconds(variant.duration),
+                          variantURL.absoluteString);
+                    if (variantAudio) return variant;
+                }
+                lastError = XTError(@"متغيرات HLS لا تحتوي على مسار صوتي.");
+            } else {
+                XTLog(@"no separate audio rendition in %@", candidate.absoluteString);
+                lastError = XTError(@"قائمة HLS لا تحتوي على مسار صوت منفصل.");
+            }
             continue;
         }
         XTLog(@"resolved audio playlist: %@", audioURL.absoluteString);
@@ -1924,6 +2003,13 @@ static BOOL XTIsHLSAsset(AVAsset *asset) {
     return url.length > 0 && [url containsString:@".m3u8"];
 }
 
+static AVAssetTrack *XTItemAudioTrack(AVPlayerItem *item) {
+    for (AVPlayerItemTrack *track in item.tracks) {
+        if ([track.assetTrack.mediaType isEqualToString:AVMediaTypeAudio]) return track.assetTrack;
+    }
+    return nil;
+}
+
 static void XTProcessAsset(AVAsset *asset,
                            AVPlayerItem *item,
                            NSString *cacheKey,
@@ -1960,7 +2046,39 @@ static void XTProcessAsset(AVAsset *asset,
     BOOL hasDirectAudio = [asset tracksWithMediaType:AVMediaTypeAudio].count > 0;
     NSError *audioResolveError = nil;
     NSError *exportError = nil;
-    if (!hasDirectAudio) {
+
+    void (^extractProgress)(double) = ^(double fraction) {
+        XTMain(^{
+            if (gGeneration.load() == generation && gState == XTStateExtracting) {
+                XTStatus([NSString stringWithFormat:@"استخراج %d%%", (int)(fraction * 100)]);
+            }
+        });
+    };
+
+    NSArray<XTChunk *> *chunks = nil;
+    NSError *itemTrackError = nil;
+    AVAssetTrack *itemAudioTrack = XTItemAudioTrack(item);
+    if (itemAudioTrack) {
+        AVAsset *trackAsset = itemAudioTrack.asset;
+        XTLog(@"item audio track=%@ asset=%@ audioTracks=%lu url=%@",
+              itemAudioTrack,
+              NSStringFromClass(trackAsset.class),
+              (unsigned long)[trackAsset tracksWithMediaType:AVMediaTypeAudio].count,
+              [trackAsset isKindOfClass:AVURLAsset.class] ? ((AVURLAsset *)trackAsset).URL : nil);
+        XTLog(@"trying the player's own audio track: %@", itemAudioTrack);
+        XTMain(^{
+            if (gGeneration.load() == generation) {
+                gState = XTStateExtracting;
+                XTStatus(@"استخراج الصوت...");
+            }
+        });
+        chunks = XTExtractAudioChunks(asset, itemAudioTrack, tempDirectory, &itemTrackError,
+                                      isCancelled, extractProgress);
+        if (chunks) XTLog(@"extracted audio from the player's own track");
+        else XTLog(@"player audio track extraction failed: %@", itemTrackError.localizedDescription);
+    }
+
+    if (!chunks && !hasDirectAudio) {
         XTLog(@"asset has no exposed audio track; trying a separate HLS audio rendition");
         XTMain(^{
             if (gGeneration.load() == generation) {
@@ -1972,27 +2090,25 @@ static void XTProcessAsset(AVAsset *asset,
         if (resolvedAudioAsset) extractionAsset = resolvedAudioAsset;
     }
 
-    XTMain(^{
-        if (gGeneration.load() == generation) {
-            gState = XTStateExtracting;
-            if (resolvedAudioAsset) XTStatus(@"استخراج (صوت منفصل)...");
-        }
-    });
+    if (!chunks) {
+        XTMain(^{
+            if (gGeneration.load() == generation) {
+                gState = XTStateExtracting;
+                if (resolvedAudioAsset) XTStatus(@"استخراج (صوت منفصل)...");
+            }
+        });
+    }
 
     BOOL hls = XTIsHLSAsset(asset) || (resolvedAudioAsset && XTIsHLSAsset(resolvedAudioAsset));
     XTLog(@"asset is HLS: %d (directAudio=%d resolvedAudio=%d)", hls, hasDirectAudio, resolvedAudioAsset != nil);
 
-    void (^extractProgress)(double) = ^(double fraction) {
-        XTMain(^{
-            if (gGeneration.load() == generation && gState == XTStateExtracting) {
-                XTStatus([NSString stringWithFormat:@"استخراج %d%%", (int)(fraction * 100)]);
-            }
-        });
-    };
-
-    NSArray<XTChunk *> *chunks = nil;
-    if (!hls && (hasDirectAudio || resolvedAudioAsset)) {
-        chunks = XTExtractAudioChunks(extractionAsset, tempDirectory, &error, isCancelled, extractProgress);
+    if (!chunks && (hasDirectAudio || resolvedAudioAsset)) {
+        BOOL resolvedHasAudio = resolvedAudioAsset &&
+            [resolvedAudioAsset tracksWithMediaType:AVMediaTypeAudio].count > 0;
+        if (!hls || resolvedHasAudio) {
+            chunks = XTExtractAudioChunks(extractionAsset, nil, tempDirectory, &error,
+                                          isCancelled, extractProgress);
+        }
     }
     if (!chunks && !isCancelled() && !hls && hasDirectAudio && !resolvedAudioAsset) {
         XTLog(@"direct audio extraction failed (%@); trying a separate HLS audio rendition",
@@ -2005,7 +2121,8 @@ static void XTProcessAsset(AVAsset *asset,
             hls = hls || XTIsHLSAsset(resolvedAudioAsset);
             if (!hls) {
                 XTStatus(@"استخراج (صوت منفصل)...");
-                chunks = XTExtractAudioChunks(extractionAsset, tempDirectory, &error, isCancelled, extractProgress);
+                chunks = XTExtractAudioChunks(extractionAsset, nil, tempDirectory, &error,
+                                              isCancelled, extractProgress);
             }
         }
     }
@@ -2018,7 +2135,8 @@ static void XTProcessAsset(AVAsset *asset,
             AVURLAsset *localAsset = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:m4aPath] options:nil];
             NSError *localError = nil;
             if (XTLoadAssetKeys(localAsset, @[@"duration", @"tracks"], isCancelled, &localError)) {
-                chunks = XTExtractAudioChunks(localAsset, tempDirectory, &error, isCancelled, extractProgress);
+                chunks = XTExtractAudioChunks(localAsset, nil, tempDirectory, &error,
+                                              isCancelled, extractProgress);
             } else {
                 error = localError;
             }
@@ -2038,11 +2156,13 @@ static void XTProcessAsset(AVAsset *asset,
             if ([track.assetTrack.mediaType isEqualToString:AVMediaTypeAudio]) itemAudioTracks++;
         }
         [details appendFormat:@"مسارات العنصر: %ld\n", (long)itemAudioTracks];
+        NSString *itemTrackMessage = itemTrackError.localizedDescription;
+        if (itemTrackMessage.length) [details appendFormat:@"مسار العنصر: %@\n", itemTrackMessage];
         if ([asset isKindOfClass:AVURLAsset.class]) {
             NSURL *sourceURL = ((AVURLAsset *)asset).URL;
-            NSString *host = sourceURL.host ?: @"";
-            NSString *file = sourceURL.lastPathComponent ?: @"";
-            [details appendFormat:@"المصدر: %@/%@\n", host, file];
+            NSString *fullURL = sourceURL.absoluteString ?: @"";
+            if (fullURL.length > 220) fullURL = [[fullURL substringToIndex:220] stringByAppendingString:@"..."];
+            [details appendFormat:@"المصدر: %@\n", fullURL];
         }
         NSString *resolveMessage = audioResolveError.localizedDescription;
         if (resolveMessage.length) [details appendFormat:@"سبب: %@\n", resolveMessage];
