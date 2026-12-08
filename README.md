@@ -17,8 +17,8 @@ Arabic subtitles for videos inside the X (Twitter) app, without leaving the app.
 
 ## Usage
 
-1. Open a video in X and let it start playing.
-2. Tap **ترجم**. The button shows the current stage: `تجهيز`, `استخراج`, `استماع`, `ترجمة`.
+1. Open a video in X and let it start playing. The **ترجم** button appears inside the video frame, in the top-right corner. If you do not see it, the player has not been detected yet.
+2. Tap **ترجم**. The button shows the current stage: `تجهيز`, `بحث عن الصوت`, `استخراج`, `تصدير`, `استماع`, `ترجمة`.
 3. Subtitles appear over the video. Tap again after changing the video.
 4. **Long-press** the button for the menu:
    - تعيين / تغيير مفتاح Groq
@@ -26,11 +26,14 @@ Arabic subtitles for videos inside the X (Twitter) app, without leaving the app.
    - مسح الكاش
    - إعادة تعيين موضع الزر
    - إلغاء العملية (while working)
-5. Drag the button anywhere; its position is remembered.
+5. Drag the button inside the video; its position is remembered relative to the video frame.
 
 ## How it works
 
 - Audio is decoded from the same `AVAsset` that X is playing, using `AVAssetReader` (mono, 16 kHz, 16-bit PCM WAV). This avoids re-downloading video, inherits X's headers/cookies, and works with HLS/TS without a manual playlist parser.
+- If X exposes the audio as a separate HLS rendition (`#EXT-X-MEDIA:TYPE=AUDIO`), the tweak resolves the audio playlist and reads that asset instead. This covers the common X case where the video variant has no audio track of its own.
+- If the stream cannot be read in place (common with HLS), the tweak exports the audio to a local M4A with `AVAssetExportSession`, then reads that local file. The button shows `تصدير` during this step.
+- The button and subtitles use `AVPlayerLayer.videoRect`, so they stay inside the actual video image, not the letterbox bars. The button is hidden when no visible video is present.
 - Audio is split into ~8-minute WAV chunks (about 15 MB each), which stay below Groq's 25 MB free-tier limit.
 - Transcription uses `whisper-large-v3-turbo` (fallback `whisper-large-v3`) with `verbose_json`.
 - Translation uses `openai/gpt-oss-120b` with a strict JSON schema and per-item indices, so the Arabic text cannot be reordered silently. It falls back to `json_object` if the schema is rejected.
@@ -40,7 +43,8 @@ Arabic subtitles for videos inside the X (Twitter) app, without leaving the app.
 ## Limits
 
 - DRM/FairPlay content and live streams are rejected with a clear message.
-- Videos without an audio track cannot be translated.
+- Videos that are silent, or that expose no audio track or resolvable HLS audio rendition, cannot be translated.
+- HLS audio protected with DRM/SAMPLE-AES cannot be exported by AVFoundation.
 - Groq free-tier limits apply (25 MB per request, daily/minute quotas). The chunking keeps requests under the size limit; rate-limit errors are retried, then reported.
 - The translation model must be available on your Groq account. If not, the alert shows the HTTP error; change the `@"model"` value in `Tweak.xm` if needed.
 
@@ -55,6 +59,8 @@ GitHub Actions also builds the `.deb` on every push.
 ## Troubleshooting
 
 - **"لم أجد فيديو يعمل الآن"**: start playback first; the tweak looks for a visible `AVPlayerLayer` with a ready item.
+- **The button is not visible**: it is only shown over a visible video. Start a video; if it still does not appear, check the `[XTranslate]` log for `selected player ...`.
+- **"لم أجد مساراً صوتياً لهذا الفيديو"**: the video may be silent, DRM-protected, or its HLS audio rendition could not be loaded. Check the log for `resolved audio playlist` / `no separate audio rendition`.
 - **"البث المباشر ... غير مدعوم"**: use a recorded video, not a live stream.
 - **"مفتاح Groq غير صالح"**: open the long-press menu → تعيين المفتاح, paste a fresh key, then اختبار المفتاح.
 - **No subtitles but the button returns to ترجم**: check the alert text; the video may have no speech, DRM, or an unsupported audio track.

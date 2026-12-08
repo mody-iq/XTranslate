@@ -24,6 +24,7 @@ static NSString *const XTKeychainAccount = @"groq";
 static NSString *const XTLegacyKeyDefaults = @"XTGroqKey";
 static NSString *const XTFallbackKeyDefaults = @"XTGroqKeyFallback";
 static NSString *const XTButtonCenterDefaults = @"XTButtonCenter";
+static NSString *const XTButtonRelativeDefaults = @"XTButtonRelative";
 static NSString *const XTCacheVersion = @"3";
 
 static const NSTimeInterval XTChunkSeconds = 480.0;      // 8 minutes -> ~15 MB WAV
@@ -1091,7 +1092,11 @@ static void XTScanLayers(CALayer *layer, UIWindow *window, XTPlayerHit **best) {
             if (isfinite(rect.size.width) && isfinite(rect.size.height)) {
                 score = rect.size.width * rect.size.height;
             }
+            CGFloat windowArea = window.bounds.size.width * window.bounds.size.height;
+            if (windowArea > 0 && score > windowArea * 0.5) score += 2e8;
             if (visible) score += 1e9;
+            if (window.isKeyWindow) score += 1e6;
+            if (window.windowLevel > UIWindowLevelNormal) score += 5e8;
             if (intersects) score += 1e7;
             if (player.rate > 0) score += 1e8;
             if (item.status == AVPlayerItemStatusReadyToPlay) score += 1e5;
@@ -1355,18 +1360,62 @@ static CGPoint XTClampCenter(CGPoint center, UIWindow *window, CGSize size) {
     return center;
 }
 
+static CGRect XTVideoRectInWindow(UIWindow *window) {
+    if (!gHit || !gHit.layer || !window) return CGRectNull;
+    CGRect source = gHit.layer.bounds;
+    CGRect video = gHit.layer.videoRect;
+    if (isfinite(video.origin.x) && isfinite(video.origin.y) &&
+        isfinite(video.size.width) && isfinite(video.size.height) &&
+        video.size.width > 2 && video.size.height > 2) {
+        source = video;
+    }
+    CGRect rect = [gHit.layer convertRect:source toLayer:window.layer];
+    if (!isfinite(rect.origin.x) || !isfinite(rect.origin.y) ||
+        !isfinite(rect.size.width) || !isfinite(rect.size.height)) return CGRectNull;
+    if (rect.size.width < 2 || rect.size.height < 2) return CGRectNull;
+    return rect;
+}
+
+static CGPoint XTClampCenterToRect(CGPoint center, CGRect rect, CGSize size, UIWindow *window) {
+    if (CGRectIsNull(rect) || rect.size.width < 2 || rect.size.height < 2) {
+        return XTClampCenter(center, window, size);
+    }
+    if (window) {
+        CGRect visible = CGRectIntersection(rect, window.bounds);
+        if (!CGRectIsNull(visible) && visible.size.width > 2 && visible.size.height > 2) rect = visible;
+    }
+    CGFloat halfWidth = size.width / 2.0;
+    CGFloat halfHeight = size.height / 2.0;
+    CGFloat margin = 6;
+    CGFloat minX = CGRectGetMinX(rect) + halfWidth + margin;
+    CGFloat maxX = CGRectGetMaxX(rect) - halfWidth - margin;
+    CGFloat minY = CGRectGetMinY(rect) + halfHeight + margin;
+    CGFloat maxY = CGRectGetMaxY(rect) - halfHeight - margin;
+    if (maxX < minX) minX = maxX = CGRectGetMidX(rect);
+    if (maxY < minY) minY = maxY = CGRectGetMidY(rect);
+    center.x = MAX(minX, MIN(center.x, maxX));
+    center.y = MAX(minY, MIN(center.y, maxY));
+    return XTClampCenter(center, window, size);
+}
+
+static BOOL XTParseRelativePoint(NSString *text, CGPoint *point) {
+    if (!text.length || !point) return NO;
+    NSArray<NSString *> *parts = [text componentsSeparatedByString:@","];
+    if (parts.count != 2) return NO;
+    double x = [parts[0] doubleValue];
+    double y = [parts[1] doubleValue];
+    if (!isfinite(x) || !isfinite(y)) return NO;
+    point->x = MAX(0.0, MIN(1.0, x));
+    point->y = MAX(0.0, MIN(1.0, y));
+    return YES;
+}
+
 static void XTPlaceButtonDefault(void) {
     XTMain(^{
         if (!gButton) return;
-        UIWindow *window = gHostWindow ?: XTActiveWindow();
-        if (!window) return;
-        CGSize size = CGSizeMake(104, 38);
-        gButton.bounds = CGRectMake(0, 0, size.width, size.height);
-        CGFloat x = window.safeAreaInsets.left + 16 + size.width / 2.0;
-        CGFloat y = window.safeAreaInsets.top + 16 + size.height / 2.0;
-        gButton.center = XTClampCenter(CGPointMake(x, y), window, size);
-        gSpinner.center = CGPointMake(CGRectGetMaxX(gButton.frame) + 14, CGRectGetMidY(gButton.frame));
         [NSUserDefaults.standardUserDefaults removeObjectForKey:XTButtonCenterDefaults];
+        [NSUserDefaults.standardUserDefaults removeObjectForKey:XTButtonRelativeDefaults];
+        XTEnsureOverlay();
     });
 }
 
@@ -1419,8 +1468,17 @@ static void XTCreateOverlayIfNeeded(void) {
 static void XTEnsureOverlay(void) {
     XTMain(^{
         XTCreateOverlayIfNeeded();
-        UIWindow *host = gHit.window ?: XTActiveWindow();
+        UIWindow *host = gHit.window ?: gHostWindow ?: XTActiveWindow();
         if (!host) return;
+
+        BOOL hasVideo = gHit && XTLayerVisible(gHit.layer, host);
+        BOOL show = hasVideo || (gState != XTStateIdle);
+        gButton.hidden = !show;
+        if (!show) {
+            gLabel.hidden = YES;
+            [gSpinner stopAnimating];
+            return;
+        }
 
         if (gHostWindow != host) {
             [gButton removeFromSuperview];
@@ -1435,14 +1493,30 @@ static void XTEnsureOverlay(void) {
         if (gButton.bounds.size.width < 1) {
             gButton.bounds = CGRectMake(0, 0, 104, 38);
         }
+
+        CGRect videoRect = hasVideo ? XTVideoRectInWindow(host) : CGRectNull;
         if (!gDragging) {
-            NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:XTButtonCenterDefaults];
-            if (saved.length) {
-                gButton.center = XTClampCenter(CGPointFromString(saved), host, gButton.bounds.size);
+            if (!CGRectIsNull(videoRect)) {
+                CGPoint relative;
+                NSString *savedRelative = [NSUserDefaults.standardUserDefaults stringForKey:XTButtonRelativeDefaults];
+                CGPoint center;
+                if (savedRelative.length && XTParseRelativePoint(savedRelative, &relative)) {
+                    center = CGPointMake(CGRectGetMinX(videoRect) + relative.x * CGRectGetWidth(videoRect),
+                                         CGRectGetMinY(videoRect) + relative.y * CGRectGetHeight(videoRect));
+                } else {
+                    center = CGPointMake(CGRectGetMaxX(videoRect) - gButton.bounds.size.width / 2.0 - 10,
+                                         CGRectGetMinY(videoRect) + gButton.bounds.size.height / 2.0 + 10);
+                }
+                gButton.center = XTClampCenterToRect(center, videoRect, gButton.bounds.size, host);
             } else {
-                CGFloat x = host.safeAreaInsets.left + 16 + gButton.bounds.size.width / 2.0;
-                CGFloat y = host.safeAreaInsets.top + 16 + gButton.bounds.size.height / 2.0;
-                gButton.center = XTClampCenter(CGPointMake(x, y), host, gButton.bounds.size);
+                NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:XTButtonCenterDefaults];
+                if (saved.length) {
+                    gButton.center = XTClampCenter(CGPointFromString(saved), host, gButton.bounds.size);
+                } else {
+                    CGFloat x = host.safeAreaInsets.left + 16 + gButton.bounds.size.width / 2.0;
+                    CGFloat y = host.safeAreaInsets.top + 16 + gButton.bounds.size.height / 2.0;
+                    gButton.center = XTClampCenter(CGPointMake(x, y), host, gButton.bounds.size);
+                }
             }
         }
 
@@ -1520,6 +1594,258 @@ static void XTFinishSuccess(NSArray<NSDictionary *> *subs,
     });
 }
 
+static BOOL XTLoadAssetKeys(AVAsset *asset,
+                            NSArray<NSString *> *keys,
+                            BOOL (^isCancelled)(void),
+                            NSError **error) {
+    if (!asset) {
+        if (error) *error = XTError(@"لا يوجد فيديو.");
+        return NO;
+    }
+    dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
+    [asset loadValuesAsynchronouslyForKeys:keys completionHandler:^{
+        dispatch_semaphore_signal(semaphore);
+    }];
+    CFAbsoluteTime startedAt = CFAbsoluteTimeGetCurrent();
+    while (YES) {
+        if (isCancelled && isCancelled()) {
+            if (error) *error = XTError(@"تم الإلغاء.");
+            return NO;
+        }
+        long result = dispatch_semaphore_wait(semaphore,
+            dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)));
+        if (result == 0) break;
+        if (CFAbsoluteTimeGetCurrent() - startedAt > XTAssetLoadTimeout) {
+            if (error) *error = XTError(@"انتهت مهلة تحميل الفيديو.");
+            return NO;
+        }
+    }
+    for (NSString *key in keys) {
+        NSError *statusError = nil;
+        AVKeyValueStatus status = [asset statusOfValueForKey:key error:&statusError];
+        if (status == AVKeyValueStatusFailed) {
+            if (error) *error = statusError ?: XTError(@"تعذر تحميل الفيديو.");
+            return NO;
+        }
+    }
+    return YES;
+}
+
+static NSString *XTAttributeValue(NSString *line, NSString *name) {
+    NSString *needle = [name stringByAppendingString:@"="];
+    NSRange range = [line rangeOfString:needle];
+    if (range.location == NSNotFound) return nil;
+    NSString *rest = [line substringFromIndex:NSMaxRange(range)];
+    if ([rest hasPrefix:@"\""]) {
+        NSRange end = [rest rangeOfString:@"\"" options:0 range:NSMakeRange(1, rest.length - 1)];
+        if (end.location == NSNotFound) return nil;
+        return [rest substringWithRange:NSMakeRange(1, end.location - 1)];
+    }
+    NSString *value = [rest componentsSeparatedByString:@","].firstObject;
+    return [value stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+}
+
+static NSURL *XTAudioPlaylistURL(NSString *playlist, NSURL *baseURL) {
+    NSURL *best = nil;
+    BOOL bestDefault = NO;
+    BOOL bestAuto = NO;
+    for (NSString *rawLine in [playlist componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
+        NSString *line = [rawLine stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+        if (![line hasPrefix:@"#EXT-X-MEDIA:"]) continue;
+        NSString *type = XTAttributeValue(line, @"TYPE");
+        if (![type isEqualToString:@"AUDIO"]) continue;
+        NSString *uri = XTAttributeValue(line, @"URI");
+        if (!uri.length) continue;
+        NSURL *candidate = [NSURL URLWithString:uri relativeToURL:baseURL].absoluteURL;
+        if (!candidate) continue;
+        if (!candidate.query.length && baseURL.query.length) {
+            NSURLComponents *components = [NSURLComponents componentsWithURL:candidate resolvingAgainstBaseURL:NO];
+            components.query = baseURL.query;
+            if (components.URL) candidate = components.URL;
+        }
+        BOOL isDefault = [[XTAttributeValue(line, @"DEFAULT") uppercaseString] isEqualToString:@"YES"];
+        BOOL isAuto = [[XTAttributeValue(line, @"AUTOSELECT") uppercaseString] isEqualToString:@"YES"];
+        if (!best || (isDefault && !bestDefault) || (isAuto && !bestAuto && !bestDefault)) {
+            best = candidate;
+            bestDefault = isDefault;
+            bestAuto = isAuto;
+        }
+    }
+    return best;
+}
+
+static NSString *XTFetchText(NSURL *url,
+                             BOOL (^isCancelled)(void),
+                             NSError **error) {
+    if (!url) return nil;
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
+    request.HTTPMethod = @"GET";
+    request.timeoutInterval = 15.0;
+    [request setValue:@"Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148"
+    forHTTPHeaderField:@"User-Agent"];
+    [request setValue:@"https://x.com/" forHTTPHeaderField:@"Referer"];
+    NSArray<NSHTTPCookie *> *cookies = [NSHTTPCookieStorage.sharedHTTPCookieStorage cookiesForURL:url];
+    if (cookies.count) {
+        NSDictionary<NSString *, NSString *> *headers = [NSHTTPCookie requestHeaderFieldsWithCookies:cookies];
+        for (NSString *key in headers) [request setValue:headers[key] forHTTPHeaderField:key];
+    }
+
+    __block NSData *data = nil;
+    __block NSURLResponse *response = nil;
+    __block NSError *transportError = nil;
+    dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
+    NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithRequest:request
+        completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+        data = d;
+        response = r;
+        transportError = e;
+        dispatch_semaphore_signal(semaphore);
+    }];
+    [task resume];
+
+    CFAbsoluteTime startedAt = CFAbsoluteTimeGetCurrent();
+    while (YES) {
+        if (isCancelled && isCancelled()) {
+            [task cancel];
+            if (error) *error = XTError(@"تم الإلغاء.");
+            return nil;
+        }
+        long result = dispatch_semaphore_wait(semaphore,
+            dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)));
+        if (result == 0) break;
+        if (CFAbsoluteTimeGetCurrent() - startedAt > 20.0) {
+            [task cancel];
+            if (error) *error = XTError(@"انتهت مهلة تحميل قائمة HLS.");
+            return nil;
+        }
+    }
+    if (transportError) {
+        if (error) *error = transportError;
+        return nil;
+    }
+    if ([response isKindOfClass:NSHTTPURLResponse.class]) {
+        NSInteger code = ((NSHTTPURLResponse *)response).statusCode;
+        if (code >= 300) {
+            if (error) *error = XTError([NSString stringWithFormat:@"HTTP %ld لقائمة HLS.", (long)code]);
+            return nil;
+        }
+    }
+    if (!data.length) return nil;
+    return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+}
+
+static AVAsset *XTResolveAudioAsset(AVAsset *asset,
+                                    AVPlayerItem *item,
+                                    BOOL (^isCancelled)(void),
+                                    NSError **error) {
+    if (![asset isKindOfClass:AVURLAsset.class]) {
+        if (error) *error = XTError(@"لا يمكن استخراج الصوت من نوع الفيديو هذا.");
+        return nil;
+    }
+    NSURL *assetURL = ((AVURLAsset *)asset).URL;
+    NSMutableArray<NSURL *> *candidates = [NSMutableArray array];
+    if (assetURL) [candidates addObject:assetURL];
+    for (AVPlayerItemAccessLogEvent *event in item.accessLog.events) {
+        NSString *logURI = event.URI;
+        if (!logURI.length) continue;
+        NSURL *logURL = [NSURL URLWithString:logURI];
+        if (logURL && ![candidates containsObject:logURL]) [candidates addObject:logURL];
+    }
+
+    for (NSURL *candidate in candidates) {
+        if (isCancelled && isCancelled()) break;
+        NSString *playlist = XTFetchText(candidate, isCancelled, nil);
+        if (!playlist.length || ![playlist containsString:@"#EXTM3U"]) continue;
+        NSURL *audioURL = XTAudioPlaylistURL(playlist, candidate);
+        if (!audioURL) {
+            XTLog(@"no separate audio rendition in %@", candidate.absoluteString);
+            continue;
+        }
+        XTLog(@"resolved audio playlist: %@", audioURL.absoluteString);
+
+        NSMutableDictionary *options = [@{
+            AVURLAssetPreferPreciseDurationAndTimingKey: @YES
+        } mutableCopy];
+        NSArray<NSHTTPCookie *> *cookies = [NSHTTPCookieStorage.sharedHTTPCookieStorage cookiesForURL:audioURL];
+        if (cookies.count) options[AVURLAssetHTTPCookiesKey] = cookies;
+        options[AVURLAssetHTTPUserAgentKey] =
+            @"Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148";
+
+        AVURLAsset *audioAsset = [AVURLAsset URLAssetWithURL:audioURL options:options];
+        NSError *loadError = nil;
+        if (!XTLoadAssetKeys(audioAsset, @[@"tracks", @"duration"], isCancelled, &loadError)) {
+            XTLog(@"audio playlist load failed: %@", loadError.localizedDescription);
+            continue;
+        }
+        NSUInteger audioTracks = [audioAsset tracksWithMediaType:AVMediaTypeAudio].count;
+        XTLog(@"audio playlist tracks=%lu duration=%.2f",
+              (unsigned long)audioTracks, CMTimeGetSeconds(audioAsset.duration));
+        if (audioTracks) return audioAsset;
+    }
+
+    if (error) *error = XTError(@"لم أجد مساراً صوتياً لهذا الفيديو. قد يكون صامتاً أو محمياً.");
+    return nil;
+}
+
+static NSString *XTExportAudioToM4A(AVAsset *asset,
+                                    NSString *directory,
+                                    BOOL (^isCancelled)(void),
+                                    NSError **error) {
+    if (!asset) {
+        if (error) *error = XTError(@"لا يوجد فيديو.");
+        return nil;
+    }
+    NSString *path = [directory stringByAppendingPathComponent:@"audio-export.m4a"];
+    [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+    AVAssetExportSession *session = [[AVAssetExportSession alloc] initWithAsset:asset
+                                                                   presetName:AVAssetExportPresetAppleM4A];
+    if (!session) {
+        if (error) *error = XTError(@"تعذر إعداد تصدير الصوت.");
+        return nil;
+    }
+    session.outputURL = [NSURL fileURLWithPath:path];
+    session.outputFileType = AVFileTypeAppleM4A;
+    session.shouldOptimizeForNetworkUse = YES;
+
+    dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
+    [session exportAsynchronouslyWithCompletionHandler:^{
+        dispatch_semaphore_signal(semaphore);
+    }];
+
+    CFAbsoluteTime startedAt = CFAbsoluteTimeGetCurrent();
+    while (YES) {
+        if (isCancelled && isCancelled()) {
+            [session cancelExport];
+            if (error) *error = XTError(@"تم الإلغاء.");
+            return nil;
+        }
+        long result = dispatch_semaphore_wait(semaphore,
+            dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)));
+        if (result == 0) break;
+        double progress = session.progress;
+        if (progress > 0.01) {
+            XTStatus([NSString stringWithFormat:@"تصدير %d%%", (int)(progress * 100)]);
+        }
+        if (CFAbsoluteTimeGetCurrent() - startedAt > XTExtractTimeout) {
+            [session cancelExport];
+            if (error) *error = XTError(@"انتهت مهلة تصدير الصوت.");
+            return nil;
+        }
+    }
+    if (session.status != AVAssetExportSessionStatusCompleted) {
+        if (error) *error = session.error ?: XTError(@"تعذر تصدير الصوت.");
+        [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+        return nil;
+    }
+    return path;
+}
+
+static BOOL XTIsHLSAsset(AVAsset *asset) {
+    if (![asset isKindOfClass:AVURLAsset.class]) return NO;
+    NSString *url = ((AVURLAsset *)asset).URL.absoluteString.lowercaseString;
+    return url.length > 0 && [url containsString:@".m3u8"];
+}
+
 static void XTProcessAsset(AVAsset *asset,
                            AVPlayerItem *item,
                            NSString *cacheKey,
@@ -1530,39 +1856,12 @@ static void XTProcessAsset(AVAsset *asset,
     NSString *tempDirectory = XTMakeTempDirectory();
     NSError *error = nil;
 
-    dispatch_semaphore_t loadSemaphore = dispatch_semaphore_create(0);
-    [asset loadValuesAsynchronouslyForKeys:@[@"duration", @"tracks"]
-                         completionHandler:^{
-        dispatch_semaphore_signal(loadSemaphore);
-    }];
-    CFAbsoluteTime loadStarted = CFAbsoluteTimeGetCurrent();
-    while (YES) {
-        if (isCancelled()) {
-            error = XTError(@"تم الإلغاء.");
-            break;
-        }
-        long result = dispatch_semaphore_wait(loadSemaphore,
-            dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)));
-        if (result == 0) break;
-        if (CFAbsoluteTimeGetCurrent() - loadStarted > XTAssetLoadTimeout) {
-            error = XTError(@"انتهت مهلة تحميل الفيديو.");
-            break;
-        }
+    if (!XTLoadAssetKeys(asset, @[@"duration", @"tracks"], isCancelled, &error)) {
+        XTFinishFailure(error ?: XTError(@"تعذر تحميل الفيديو."), generation, tempDirectory);
+        return;
     }
-
-    if (!error) {
-        for (NSString *key in @[@"duration", @"tracks"]) {
-            NSError *statusError = nil;
-            AVKeyValueStatus status = [asset statusOfValueForKey:key error:&statusError];
-            if (status == AVKeyValueStatusFailed) {
-                error = statusError ?: XTError(@"تعذر تحميل الفيديو.");
-                break;
-            }
-        }
-    }
-
-    if (error || isCancelled()) {
-        XTFinishFailure(error ?: XTError(@"تم الإلغاء."), generation, tempDirectory);
+    if (isCancelled()) {
+        XTFinishFailure(XTError(@"تم الإلغاء."), generation, tempDirectory);
         return;
     }
 
@@ -1572,17 +1871,85 @@ static void XTProcessAsset(AVAsset *asset,
         return;
     }
 
+    XTLog(@"asset loaded: class=%@ url=%@ duration=%.2f audioTracks=%lu",
+          NSStringFromClass(asset.class),
+          [asset isKindOfClass:AVURLAsset.class] ? ((AVURLAsset *)asset).URL : nil,
+          duration,
+          (unsigned long)[asset tracksWithMediaType:AVMediaTypeAudio].count);
+
+    AVAsset *resolvedAudioAsset = nil;
+    AVAsset *extractionAsset = asset;
+    BOOL hasDirectAudio = [asset tracksWithMediaType:AVMediaTypeAudio].count > 0;
+    NSError *audioResolveError = nil;
+    if (!hasDirectAudio) {
+        XTLog(@"asset has no exposed audio track; trying a separate HLS audio rendition");
+        XTMain(^{
+            if (gGeneration.load() == generation) {
+                gState = XTStateExtracting;
+                XTStatus(@"بحث عن الصوت...");
+            }
+        });
+        resolvedAudioAsset = XTResolveAudioAsset(asset, item, isCancelled, &audioResolveError);
+        if (resolvedAudioAsset) extractionAsset = resolvedAudioAsset;
+    }
+
     XTMain(^{
-        if (gGeneration.load() == generation) gState = XTStateExtracting;
+        if (gGeneration.load() == generation) {
+            gState = XTStateExtracting;
+            if (resolvedAudioAsset) XTStatus(@"استخراج (صوت منفصل)...");
+        }
     });
-    NSArray<XTChunk *> *chunks = XTExtractAudioChunks(asset, tempDirectory, &error, isCancelled, ^(double fraction) {
+
+    BOOL hls = XTIsHLSAsset(asset) || (resolvedAudioAsset && XTIsHLSAsset(resolvedAudioAsset));
+    XTLog(@"asset is HLS: %d (directAudio=%d resolvedAudio=%d)", hls, hasDirectAudio, resolvedAudioAsset != nil);
+
+    void (^extractProgress)(double) = ^(double fraction) {
         XTMain(^{
             if (gGeneration.load() == generation && gState == XTStateExtracting) {
                 XTStatus([NSString stringWithFormat:@"استخراج %d%%", (int)(fraction * 100)]);
             }
         });
-    });
+    };
+
+    NSArray<XTChunk *> *chunks = nil;
+    if (!hls && (hasDirectAudio || resolvedAudioAsset)) {
+        chunks = XTExtractAudioChunks(extractionAsset, tempDirectory, &error, isCancelled, extractProgress);
+    }
+    if (!chunks && !isCancelled() && !hls && hasDirectAudio && !resolvedAudioAsset) {
+        XTLog(@"direct audio extraction failed (%@); trying a separate HLS audio rendition",
+              error.localizedDescription);
+        XTStatus(@"بحث عن الصوت...");
+        NSError *fallbackResolveError = nil;
+        resolvedAudioAsset = XTResolveAudioAsset(asset, item, isCancelled, &fallbackResolveError);
+        if (resolvedAudioAsset) {
+            extractionAsset = resolvedAudioAsset;
+            hls = hls || XTIsHLSAsset(resolvedAudioAsset);
+            if (!hls) {
+                XTStatus(@"استخراج (صوت منفصل)...");
+                chunks = XTExtractAudioChunks(extractionAsset, tempDirectory, &error, isCancelled, extractProgress);
+            }
+        }
+    }
+    if (!chunks && !isCancelled()) {
+        AVAsset *exportAsset = resolvedAudioAsset ?: asset;
+        XTLog(@"trying AVAssetExportSession for audio (%@)", NSStringFromClass(exportAsset.class));
+        XTStatus(@"تصدير الصوت...");
+        NSError *exportError = nil;
+        NSString *m4aPath = XTExportAudioToM4A(exportAsset, tempDirectory, isCancelled, &exportError);
+        if (m4aPath) {
+            AVURLAsset *localAsset = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:m4aPath] options:nil];
+            NSError *localError = nil;
+            if (XTLoadAssetKeys(localAsset, @[@"duration", @"tracks"], isCancelled, &localError)) {
+                chunks = XTExtractAudioChunks(localAsset, tempDirectory, &error, isCancelled, extractProgress);
+            } else {
+                error = localError;
+            }
+        } else if (exportError) {
+            error = exportError;
+        }
+    }
     if (!chunks) {
+        if (!hasDirectAudio && !resolvedAudioAsset && audioResolveError) error = audioResolveError;
         XTFinishFailure(error ?: XTError(@"تعذر استخراج الصوت."), generation, tempDirectory);
         return;
     }
@@ -1719,6 +2086,12 @@ static void XTStartTranslation(void) {
             return;
         }
 
+        XTLog(@"start: item=%@ asset=%@ url=%@ audioTracks=%lu",
+              NSStringFromClass(item.class),
+              NSStringFromClass(asset.class),
+              [asset isKindOfClass:AVURLAsset.class] ? ((AVURLAsset *)asset).URL : nil,
+              (unsigned long)[asset tracksWithMediaType:AVMediaTypeAudio].count);
+
         gHit = hit;
         gItem = item;
         XTEnsureOverlay();
@@ -1825,14 +2198,33 @@ static void XTCancelWork(void) {
         UIWindow *window = gButton.window ?: gHostWindow;
         CGPoint center = CGPointMake(gButton.center.x + translation.x,
                                      gButton.center.y + translation.y);
-        if (window) gButton.center = XTClampCenter(center, window, gButton.bounds.size);
+        if (window) {
+            CGRect videoRect = gHit ? XTVideoRectInWindow(window) : CGRectNull;
+            if (!CGRectIsNull(videoRect)) {
+                gButton.center = XTClampCenterToRect(center, videoRect, gButton.bounds.size, window);
+            } else {
+                gButton.center = XTClampCenter(center, window, gButton.bounds.size);
+            }
+        }
         gSpinner.center = CGPointMake(CGRectGetMaxX(gButton.frame) + 14, CGRectGetMidY(gButton.frame));
         [pan setTranslation:CGPointZero inView:container];
     } else if (pan.state == UIGestureRecognizerStateEnded ||
                pan.state == UIGestureRecognizerStateCancelled) {
         gDragging = NO;
-        [NSUserDefaults.standardUserDefaults setObject:NSStringFromCGPoint(gButton.center)
-                                               forKey:XTButtonCenterDefaults];
+        UIWindow *window = gButton.window ?: gHostWindow;
+        CGRect videoRect = (window && gHit) ? XTVideoRectInWindow(window) : CGRectNull;
+        if (!CGRectIsNull(videoRect) && videoRect.size.width > 1 && videoRect.size.height > 1) {
+            CGFloat relativeX = (gButton.center.x - CGRectGetMinX(videoRect)) / CGRectGetWidth(videoRect);
+            CGFloat relativeY = (gButton.center.y - CGRectGetMinY(videoRect)) / CGRectGetHeight(videoRect);
+            relativeX = MAX(0.0, MIN(1.0, relativeX));
+            relativeY = MAX(0.0, MIN(1.0, relativeY));
+            [NSUserDefaults.standardUserDefaults setObject:[NSString stringWithFormat:@"%.4f,%.4f", relativeX, relativeY]
+                                                   forKey:XTButtonRelativeDefaults];
+            [NSUserDefaults.standardUserDefaults removeObjectForKey:XTButtonCenterDefaults];
+        } else {
+            [NSUserDefaults.standardUserDefaults setObject:NSStringFromCGPoint(gButton.center)
+                                                   forKey:XTButtonCenterDefaults];
+        }
     }
 }
 
@@ -1842,11 +2234,8 @@ static void XTCancelWork(void) {
 
 - (void)layoutLabel {
     if (!gHit || !gHostWindow || gLabel.hidden) return;
-    CGRect videoRect = [gHit.layer convertRect:gHit.layer.bounds toLayer:gHostWindow.layer];
-    if (!isfinite(videoRect.size.width) || !isfinite(videoRect.size.height) ||
-        videoRect.size.width < 2 || videoRect.size.height < 2) {
-        videoRect = gHostWindow.bounds;
-    }
+    CGRect videoRect = XTVideoRectInWindow(gHostWindow);
+    if (CGRectIsNull(videoRect)) videoRect = gHostWindow.bounds;
 
     CGFloat maxWidth = MIN(videoRect.size.width - 24, gHostWindow.bounds.size.width - 24);
     if (maxWidth < 120) maxWidth = 120;
@@ -1877,16 +2266,27 @@ static void XTCancelWork(void) {
                 gItem = currentItem;
                 gSubs = nil;
                 gLabel.hidden = YES;
+                AVAsset *asset = currentItem.asset;
+                XTLog(@"selected player layer=%@ window=%@ level=%.0f rate=%.2f itemStatus=%ld asset=%@ url=%@ audioTracks=%lu",
+                      NSStringFromClass(hit.layer.class),
+                      NSStringFromClass(hit.window.class),
+                      hit.window.windowLevel,
+                      hit.player.rate,
+                      (long)currentItem.status,
+                      NSStringFromClass(asset.class),
+                      [asset isKindOfClass:AVURLAsset.class] ? ((AVURLAsset *)asset).URL : nil,
+                      (unsigned long)[asset tracksWithMediaType:AVMediaTypeAudio].count);
             } else {
                 gHit = hit;
             }
         } else {
+            if (gHit) XTLog(@"no visible player; hiding overlay");
             gHit = nil;
             gItem = nil;
             gLabel.hidden = YES;
         }
-        XTEnsureOverlay();
     }
+    if (gTickCount % 2 == 0) XTEnsureOverlay();
 
     if (!gSubs.count || !gHit || !gItem || gHit.player.currentItem != gItem) {
         gLabel.hidden = YES;
@@ -1924,8 +2324,8 @@ static void XTCancelWork(void) {
 
     if (![gLabel.text isEqualToString:text]) {
         gLabel.text = text;
-        CGRect videoRect = [gHit.layer convertRect:gHit.layer.bounds toLayer:gHostWindow.layer];
-        CGFloat videoHeight = videoRect.size.height;
+        CGRect videoRect = XTVideoRectInWindow(gHostWindow);
+        CGFloat videoHeight = CGRectIsNull(videoRect) ? gHostWindow.bounds.size.height : videoRect.size.height;
         CGFloat fontSize = videoHeight > 380 ? 20 : (videoHeight > 220 ? 17 : 15);
         gLabel.font = [UIFont systemFontOfSize:fontSize weight:UIFontWeightSemibold];
     }
