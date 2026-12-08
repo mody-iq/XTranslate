@@ -1066,6 +1066,8 @@ static NSArray<UIWindow *> *XTAllWindows(void) {
 static UIWindow *XTActiveWindow(void) {
     NSArray<UIWindow *> *windows = XTAllWindows();
     for (UIWindow *window in windows) if (window.isKeyWindow) return window;
+    UIWindow *legacy = UIApplication.sharedApplication.keyWindow;
+    if (legacy) return legacy;
     return windows.firstObject;
 }
 
@@ -1468,23 +1470,23 @@ static void XTCreateOverlayIfNeeded(void) {
 static void XTEnsureOverlay(void) {
     XTMain(^{
         XTCreateOverlayIfNeeded();
-        UIWindow *host = gHit.window ?: gHostWindow ?: XTActiveWindow();
+        UIWindow *active = XTActiveWindow();
+        UIWindow *host = gHit.window ?: active ?: gHostWindow;
+        if (gHit.window && active && active != gHit.window &&
+            (active.isKeyWindow || active.windowLevel > gHit.window.windowLevel)) {
+            host = active;
+        }
         if (!host) return;
 
-        BOOL hasVideo = gHit && XTLayerVisible(gHit.layer, host);
-        BOOL show = hasVideo || (gState != XTStateIdle);
-        gButton.hidden = !show;
-        if (!show) {
-            gLabel.hidden = YES;
-            [gSpinner stopAnimating];
-            return;
-        }
+        BOOL hasVideo = gHit != nil;
+        gButton.hidden = NO;
 
         if (gHostWindow != host) {
             [gButton removeFromSuperview];
             [gLabel removeFromSuperview];
             [gSpinner removeFromSuperview];
             gHostWindow = host;
+            XTLog(@"overlay host: %@", NSStringFromClass(host.class));
         }
         if (!gButton.superview) [host addSubview:gButton];
         if (!gLabel.superview) [host addSubview:gLabel];
@@ -1513,7 +1515,7 @@ static void XTEnsureOverlay(void) {
                 if (saved.length) {
                     gButton.center = XTClampCenter(CGPointFromString(saved), host, gButton.bounds.size);
                 } else {
-                    CGFloat x = host.safeAreaInsets.left + 16 + gButton.bounds.size.width / 2.0;
+                    CGFloat x = host.bounds.size.width - host.safeAreaInsets.right - 16 - gButton.bounds.size.width / 2.0;
                     CGFloat y = host.safeAreaInsets.top + 16 + gButton.bounds.size.height / 2.0;
                     gButton.center = XTClampCenter(CGPointMake(x, y), host, gButton.bounds.size);
                 }
@@ -1526,11 +1528,16 @@ static void XTEnsureOverlay(void) {
         }
         gSpinner.center = CGPointMake(spinnerX, CGRectGetMidY(gButton.frame));
 
-        UIViewController *root = host.rootViewController;
-        UIWindow *activeWindow = XTActiveWindow();
-        BOOL hasModal = root.presentedViewController != nil ||
-                        (activeWindow && activeWindow.rootViewController.presentedViewController != nil);
-        if (!hasModal) {
+        UIViewController *presented = host.rootViewController.presentedViewController;
+        if (!presented) {
+            UIWindow *activeWindow = XTActiveWindow();
+            if (activeWindow && activeWindow != host) {
+                presented = activeWindow.rootViewController.presentedViewController;
+            }
+        }
+        BOOL isAlert = [presented isKindOfClass:UIAlertController.class] ||
+                       [presented.presentedViewController isKindOfClass:UIAlertController.class];
+        if (!isAlert) {
             [host bringSubviewToFront:gLabel];
             [host bringSubviewToFront:gSpinner];
             [host bringSubviewToFront:gButton];
@@ -2164,6 +2171,7 @@ static void XTCancelWork(void) {
 
 - (void)start {
     XTMain(^{
+        XTLog(@"overlay starting");
         XTMigrateLegacyKey();
         XTCreateOverlayIfNeeded();
         XTEnsureOverlay();
