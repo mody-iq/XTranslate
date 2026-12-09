@@ -2860,6 +2860,10 @@ static void XTProcessAsset(AVAsset *asset,
     XTFinishSuccess(displaySubs, cacheKey, item, generation, translationFailures, failedChunks, tempDirectory);
 }
 
+@protocol XTTextProviding <NSObject>
+- (NSString *)text;
+@end
+
 static void XTCollectVisibleTexts(UIView *view, NSMutableArray<NSString *> *out) {
     if (!view || view.hidden || view.alpha < 0.01) return;
     if ([view isKindOfClass:UILabel.class]) {
@@ -2871,6 +2875,9 @@ static void XTCollectVisibleTexts(UIView *view, NSMutableArray<NSString *> *out)
     } else if ([view isKindOfClass:UITextField.class]) {
         NSString *text = ((UITextField *)view).text;
         if (text.length) [out addObject:text];
+    } else if ([view respondsToSelector:@selector(text)]) {
+        NSString *text = [(id<XTTextProviding>)view text];
+        if ([text isKindOfClass:NSString.class] && text.length) [out addObject:text];
     }
     for (UIView *subview in view.subviews) XTCollectVisibleTexts(subview, out);
 }
