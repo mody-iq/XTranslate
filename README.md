@@ -37,8 +37,11 @@ Arabic subtitles for videos inside the X (Twitter) app, without leaving the app.
 - If the stream cannot be read in place (common with HLS), the tweak exports the audio to a local M4A with `AVAssetExportSession`, then reads that local file. The button shows `تصدير` during this step.
 - The button and subtitles use `AVPlayerLayer.videoRect`, so they stay inside the actual video image, not the letterbox bars. The button is always available; it sits at the top-right of the screen until a player is detected, then moves inside the video image.
 - Audio is split into ~8-minute WAV chunks (about 15 MB each), which stay below Groq's 25 MB free-tier limit.
-- Transcription uses `whisper-large-v3-turbo` (fallback `whisper-large-v3`) with `verbose_json`.
+- Transcription uses `whisper-large-v3` (fallback `whisper-large-v3-turbo`) with `verbose_json`.
 - Translation uses `openai/gpt-oss-120b` with a strict JSON schema and per-item indices, so the Arabic text cannot be reordered silently. It falls back to `json_object` if the schema is rejected.
+- Short Whisper segments are merged into sentences before translation, and each translation batch receives neighboring lines as context. A second Arabic editor pass then improves grammar and fluency while keeping each item's timing.
+- Subtitle timing uses absolute audio presentation timestamps (not timestamps relative to the first sample) plus a 0.25s display delay. Long-press the button and choose `تأخير الترجمة` to tune it if subtitles still lead or lag the speech.
+- Subtitles use a 14–16 pt medium font, at most three lines, and a compact translucent background.
 - Transient HTTP failures (429/5xx/timeouts) are retried with exponential backoff. A 401 shows the key dialog.
 - Results are cached in `Library/Caches/XTranslate/`.
 
