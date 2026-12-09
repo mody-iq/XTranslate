@@ -39,10 +39,12 @@ Arabic subtitles for videos inside the X (Twitter) app, without leaving the app.
 - Audio is split into ~8-minute WAV chunks (about 15 MB each), which stay below Groq's 25 MB free-tier limit.
 - Transcription uses `whisper-large-v3` (fallback `whisper-large-v3-turbo`) with `verbose_json`.
 - Translation uses `openai/gpt-oss-120b` with a strict JSON schema and per-item indices, so the Arabic text cannot be reordered silently. It falls back to `json_object` if the schema is rejected.
-- Short Whisper segments are merged into sentences before translation, and each translation batch receives neighboring lines as context. A second Arabic editor pass then improves grammar and fluency while keeping each item's timing.
+- Short Whisper segments are merged into sentences before translation, and each translation batch receives neighboring lines plus the visible post caption as context.
+- The translation prompt treats the transcript as potentially misheard: it corrects similar-sounding words (for example `breathe` vs `breed`) from the post context and refuses to translate nonsense literally.
+- Only two Groq calls are made per video (transcription and translation). A 429 backoff shows `حد Groq — انتظار Ns` instead of an unexplained countdown.
 - Subtitle timing uses absolute audio presentation timestamps (not timestamps relative to the first sample) plus a 0.25s display delay. Long-press the button and choose `تأخير الترجمة` to tune it if subtitles still lead or lag the speech.
 - Subtitles use a 14–16 pt medium font, at most three lines, and a compact translucent background.
-- `فصل المتحدثين` assigns each line to speaker 0/1/2 from the transcript, pauses, questions and answers. Rapid two-person exchanges become movie-style cues with `-` prefixes and distinct colors; a single speaker keeps one plain line. Long-press the button to toggle it off if the assignment is wrong.
+- `فصل المتحدثين` uses a local pause/question heuristic to assign lines to speaker 0/1; rapid two-person exchanges become movie-style cues with `-` prefixes and distinct colors; a single speaker keeps one plain line. Long-press the button to toggle it off if the assignment is wrong.
 - Transient HTTP failures (429/5xx/timeouts) are retried with exponential backoff. A 401 shows the key dialog.
 - Results are cached in `Library/Caches/XTranslate/`.
 

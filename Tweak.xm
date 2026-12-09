@@ -27,7 +27,7 @@ static NSString *const XTButtonCenterDefaults = @"XTButtonCenter";
 static NSString *const XTButtonRelativeDefaults = @"XTButtonRelative";
 static NSString *const XTSubtitleDelayDefaults = @"XTSubtitleDelay";
 static NSString *const XTEnableSpeakersDefaults = @"XTEnableSpeakers";
-static NSString *const XTCacheVersion = @"5";
+static NSString *const XTCacheVersion = @"6";
 
 static const NSTimeInterval XTChunkSeconds = 480.0;      // 8 minutes -> ~15 MB WAV
 static const NSUInteger XTSampleRate = 16000;
@@ -649,7 +649,7 @@ static NSData *XTRequestWithRetry(NSURLRequest *request,
             if ([retryAfter doubleValue] > 0) delay = MAX(delay, [retryAfter doubleValue]);
         }
         delay += (arc4random_uniform(400) / 1000.0);
-        XTStatus([NSString stringWithFormat:@"انتظار %ds", (int)ceil(delay)]);
+        XTStatus([NSString stringWithFormat:@"حد Groq — انتظار %ds", (int)ceil(delay)]);
         XTLog(@"retrying Groq in %.1fs (HTTP %ld)", delay, (long)code);
 
         CFAbsoluteTime until = CFAbsoluteTimeGetCurrent() + delay;
@@ -843,9 +843,12 @@ static NSString *XTTranslationSystemPrompt(BOOL useSchema) {
         @"You are a professional Arabic subtitle translator and editor. "
         @"Translate every \"t\" value into natural, idiomatic Modern Standard Arabic suitable for on-screen subtitles. "
         @"Translate meaning and intent, not word for word. Use the surrounding items and the \"context\" field for continuity, pronouns, names, and tone. "
+        @"The transcript may contain speech-recognition errors. If a literal translation is nonsensical or conflicts with \"video_context\", infer the intended meaning from the context and translate it naturally; never translate nonsense literally. "
+        @"Pay special attention to similar-sounding words that change the meaning (for example, \"breed\" vs \"breathe\") and use the context to choose the intended one. "
         @"Keep each translation concise (at most two short lines), clear, and easy to read; avoid literal calques, filler, and explanations. "
         @"Use consistent terminology. Keep names, numbers, and formatting. "
         @"The \"context\" field is only for understanding; do not translate it. "
+        @"The \"video_context\" field is the post caption or visible on-screen text; use it only to resolve ambiguous or misheard lines, and do not translate it. "
         @"If a source line is already Arabic, keep it in Arabic and only fix punctuation; do not paraphrase it. "
         @"Do not merge, split, reorder, omit, or add items. Keep each \"i\" exactly as given. "
         @"Silently self-edit each line for grammar and fluency before returning. "
@@ -876,6 +879,7 @@ static NSString *XTExtractJSONObject(NSString *text) {
 
 static NSArray<NSString *> *XTTranslateBatchFormat(NSArray<NSString *> *texts,
                                                     NSString *context,
+                                                    NSString *videoContext,
                                                     NSString *systemPrompt,
                                                     BOOL useSchema,
                                                     BOOL (^isCancelled)(void),
@@ -887,6 +891,7 @@ static NSArray<NSString *> *XTTranslateBatchFormat(NSArray<NSString *> *texts,
     }
     NSDictionary *userObject = @{
         @"context": context ?: @"",
+        @"video_context": videoContext ?: @"",
         @"items": items
     };
     NSData *userData = [NSJSONSerialization dataWithJSONObject:userObject options:0 error:nil];
@@ -1023,18 +1028,21 @@ static NSArray<NSString *> *XTTranslateBatchFormat(NSArray<NSString *> *texts,
 
 static NSArray<NSString *> *XTTranslateBatch(NSArray<NSString *> *texts,
                                               NSString *context,
+                                              NSString *videoContext,
                                               BOOL (^isCancelled)(void),
                                               NSError **error) {
     NSHTTPURLResponse *response = nil;
     NSError *firstError = nil;
-    NSArray *result = XTTranslateBatchFormat(texts, context, nil, YES, isCancelled, &response, &firstError);
+    NSArray *result = XTTranslateBatchFormat(texts, context, videoContext, nil, YES,
+                                             isCancelled, &response, &firstError);
     if (result) return result;
 
     BOOL parseProblem = (response.statusCode == 200 && firstError != nil);
     if (response.statusCode == 400 || response.statusCode == 422 || parseProblem) {
         XTLog(@"json_schema rejected, retrying with json_object: %@", firstError.localizedDescription);
         NSError *secondError = nil;
-        result = XTTranslateBatchFormat(texts, context, nil, NO, isCancelled, &response, &secondError);
+        result = XTTranslateBatchFormat(texts, context, videoContext, nil, NO,
+                                        isCancelled, &response, &secondError);
         if (result) return result;
         if (error) *error = secondError ?: firstError;
         return nil;
@@ -1045,6 +1053,7 @@ static NSArray<NSString *> *XTTranslateBatch(NSArray<NSString *> *texts,
 }
 
 static NSArray<NSString *> *XTTranslateTexts(NSArray<NSString *> *texts,
+                                              NSString *videoContext,
                                               BOOL (^isCancelled)(void),
                                               void (^progress)(NSInteger, NSInteger),
                                               NSInteger *failures,
@@ -1067,7 +1076,7 @@ static NSArray<NSString *> *XTTranslateTexts(NSArray<NSString *> *texts,
         NSString *context = [[texts subarrayWithRange:NSMakeRange(contextStart, contextEnd - contextStart)]
                              componentsJoinedByString:@"\n"];
         NSError *batchError = nil;
-        NSArray *translated = XTTranslateBatch(batch, context, isCancelled, &batchError);
+        NSArray *translated = XTTranslateBatch(batch, context, videoContext, isCancelled, &batchError);
 
         if (isCancelled && isCancelled()) {
             if (error) *error = XTError(@"تم الإلغاء.");
@@ -1114,7 +1123,7 @@ static NSArray<NSString *> *XTRefineBatch(NSArray<NSString *> *texts,
                                           NSError **error) {
     NSHTTPURLResponse *response = nil;
     NSError *firstError = nil;
-    NSArray *result = XTTranslateBatchFormat(texts, context, XTRefineSystemPrompt(YES), YES,
+    NSArray *result = XTTranslateBatchFormat(texts, context, nil, XTRefineSystemPrompt(YES), YES,
                                              isCancelled, &response, &firstError);
     if (result) return result;
 
@@ -1122,7 +1131,7 @@ static NSArray<NSString *> *XTRefineBatch(NSArray<NSString *> *texts,
     if (response.statusCode == 400 || response.statusCode == 422 || parseProblem) {
         XTLog(@"refine schema rejected, retrying with json_object: %@", firstError.localizedDescription);
         NSError *secondError = nil;
-        result = XTTranslateBatchFormat(texts, context, XTRefineSystemPrompt(NO), NO,
+        result = XTTranslateBatchFormat(texts, context, nil, XTRefineSystemPrompt(NO), NO,
                                         isCancelled, &response, &secondError);
         if (result) return result;
         if (error) *error = secondError ?: firstError;
@@ -1288,6 +1297,32 @@ static BOOL XTAssignSpeakers(NSMutableArray<NSDictionary *> *segments,
         }
     }
     return success;
+}
+
+static void XTAssignSpeakersLocal(NSMutableArray<NSDictionary *> *segments) {
+    if (!segments.count) return;
+
+    NSUInteger questions = 0;
+    for (NSDictionary *segment in segments) {
+        NSString *text = segment[@"t"] ?: @"";
+        if ([text containsString:@"?"] || [text containsString:@"؟"]) questions++;
+    }
+    BOOL dialogue = (questions >= 2 && segments.count >= 4);
+    NSInteger speaker = 0;
+
+    for (NSUInteger i = 0; i < segments.count; i++) {
+        if (dialogue && i > 0) {
+            double gap = [segments[i][@"s"] doubleValue] - [segments[i - 1][@"e"] doubleValue];
+            NSString *previous = segments[i - 1][@"t"] ?: @"";
+            BOOL previousQuestion = [previous hasSuffix:@"?"] || [previous hasSuffix:@"؟"];
+            if (gap >= 0.45 || (previousQuestion && gap >= 0.15)) {
+                speaker = 1 - speaker;
+            }
+        }
+        NSMutableDictionary *updated = [segments[i] mutableCopy];
+        updated[@"sp"] = @(dialogue ? speaker : 0);
+        segments[i] = updated;
+    }
 }
 
 #pragma mark - Player discovery
@@ -2479,7 +2514,8 @@ static AVAssetTrack *XTItemAudioTrack(AVPlayerItem *item) {
 static void XTProcessAsset(AVAsset *asset,
                            AVPlayerItem *item,
                            NSString *cacheKey,
-                           int generation) {
+                           int generation,
+                           NSString *videoContext) {
     BOOL (^isCancelled)(void) = ^BOOL{
         return gCancelRequested.load() || gGeneration.load() != generation;
     };
@@ -2708,17 +2744,7 @@ static void XTProcessAsset(AVAsset *asset,
     }];
 
     if (XTEnableSpeakersValue()) {
-        XTMain(^{
-            if (gGeneration.load() == generation) XTStatus(@"تحديد المتحدثين...");
-        });
-        NSError *speakerError = nil;
-        if (!XTAssignSpeakers(allSegments, isCancelled, &speakerError)) {
-            if (isCancelled()) {
-                XTFinishFailure(XTError(@"تم الإلغاء."), generation, tempDirectory);
-                return;
-            }
-            XTLog(@"speaker assignment failed: %@", speakerError.localizedDescription ?: @"unknown");
-        }
+        XTAssignSpeakersLocal(allSegments);
     } else {
         for (NSUInteger i = 0; i < allSegments.count; i++) {
             NSMutableDictionary *updated = [allSegments[i] mutableCopy];
@@ -2761,7 +2787,7 @@ static void XTProcessAsset(AVAsset *asset,
     });
     NSInteger translationFailures = 0;
     NSError *translationError = nil;
-    NSArray<NSString *> *translated = XTTranslateTexts(texts, isCancelled, ^(NSInteger current, NSInteger total) {
+    NSArray<NSString *> *translated = XTTranslateTexts(texts, videoContext, isCancelled, ^(NSInteger current, NSInteger total) {
         XTMain(^{
             if (gGeneration.load() == generation) {
                 XTStatus([NSString stringWithFormat:@"ترجمة %ld/%ld", (long)current, (long)total]);
@@ -2772,25 +2798,6 @@ static void XTProcessAsset(AVAsset *asset,
     if (!translated) {
         XTFinishFailure(translationError ?: XTError(@"تعذرت الترجمة."), generation, tempDirectory);
         return;
-    }
-
-    NSError *refineError = nil;
-    NSArray<NSString *> *refined = XTRefineTexts(texts, translated, isCancelled,
-        ^(NSInteger current, NSInteger total) {
-            XTMain(^{
-                if (gGeneration.load() == generation) {
-                    XTStatus([NSString stringWithFormat:@"تحسين %ld/%ld", (long)current, (long)total]);
-                }
-            });
-        }, &refineError);
-    if (!refined) {
-        if (isCancelled()) {
-            XTFinishFailure(XTError(@"تم الإلغاء."), generation, tempDirectory);
-            return;
-        }
-        XTLog(@"translation refine skipped: %@", refineError.localizedDescription ?: @"unknown");
-    } else {
-        translated = refined;
     }
 
     NSMutableArray<NSDictionary *> *subs = [NSMutableArray arrayWithCapacity:allSegments.count];
@@ -2851,6 +2858,60 @@ static void XTProcessAsset(AVAsset *asset,
     }
 
     XTFinishSuccess(displaySubs, cacheKey, item, generation, translationFailures, failedChunks, tempDirectory);
+}
+
+static void XTCollectVisibleTexts(UIView *view, NSMutableArray<NSString *> *out) {
+    if (!view || view.hidden || view.alpha < 0.01) return;
+    if ([view isKindOfClass:UILabel.class]) {
+        NSString *text = ((UILabel *)view).text;
+        if (text.length) [out addObject:text];
+    } else if ([view isKindOfClass:UITextView.class]) {
+        NSString *text = ((UITextView *)view).text;
+        if (text.length) [out addObject:text];
+    } else if ([view isKindOfClass:UITextField.class]) {
+        NSString *text = ((UITextField *)view).text;
+        if (text.length) [out addObject:text];
+    }
+    for (UIView *subview in view.subviews) XTCollectVisibleTexts(subview, out);
+}
+
+static NSString *XTVideoContextText(UIWindow *window) {
+    if (!window) return @"";
+    NSMutableArray<NSString *> *raw = [NSMutableArray array];
+    XTCollectVisibleTexts(window, raw);
+
+    NSArray<NSString *> *ignored = @[
+        @"ترجم", @"متابع", @"متابعة", @"إعجاب", @"أعجبني", @"رد", @"إعادة", @"مشاركة",
+        @"نسخ", @"إغلاق", @"تأخير الترجمة", @"فصل المتحدثين", @"مسح الكاش",
+        @"اختبار المفتاح", @"تعيين / تغيير مفتاح Groq", @"إعادة تعيين موضع الزر",
+        @"إلغاء العملية", @"لاحقاً", @"تعديل المفتاح", @"تحقق...", @"تجهيز...",
+        @"استماع", @"ترجمة", @"تحسين", @"تحديد المتحدثين..."
+    ];
+    NSMutableArray<NSString *> *filtered = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    NSString *subtitle = gLabel.text ?: @"";
+    NSString *buttonTitle = gButton.titleLabel.text ?: @"";
+
+    for (NSString *text in raw) {
+        NSString *trimmed = XTTrim(text);
+        if (trimmed.length < 12) continue;
+        if ([trimmed isEqualToString:subtitle] || [trimmed isEqualToString:buttonTitle]) continue;
+        if ([ignored containsObject:trimmed]) continue;
+        if ([trimmed rangeOfCharacterFromSet:NSCharacterSet.letterCharacterSet].location == NSNotFound) continue;
+        if ([trimmed hasPrefix:@"http"]) continue;
+        if ([seen containsObject:trimmed]) continue;
+        [seen addObject:trimmed];
+        [filtered addObject:trimmed];
+        if (filtered.count >= 20) break;
+    }
+
+    [filtered sortUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+        if (a.length == b.length) return NSOrderedSame;
+        return a.length > b.length ? NSOrderedAscending : NSOrderedDescending;
+    }];
+    NSString *context = [filtered componentsJoinedByString:@"\n"];
+    if (context.length > 800) context = [context substringToIndex:800];
+    return context;
 }
 
 static void XTStartTranslation(void) {
@@ -2930,8 +2991,10 @@ static void XTStartTranslation(void) {
         [gSpinner startAnimating];
         XTStatus(@"تجهيز...");
 
+        NSString *videoContext = XTVideoContextText(hit.window ?: gHostWindow);
+        XTLog(@"video context length=%lu", (unsigned long)videoContext.length);
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            XTProcessAsset(asset, item, cacheKey, generation);
+            XTProcessAsset(asset, item, cacheKey, generation, videoContext);
         });
     });
 }
