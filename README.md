@@ -42,7 +42,7 @@ Arabic subtitles for videos inside the X (Twitter) app, without leaving the app.
 - Short Whisper segments are merged into sentences before translation, and each translation batch receives neighboring lines plus the visible post caption as context.
 - The translation prompt treats the transcript as potentially misheard: it corrects similar-sounding words (for example `breathe` vs `breed`) from the post context and refuses to translate nonsense literally.
 - Each translation item also carries its speaker id and estimated voice gender, so Arabic pronouns and verb agreement stay consistent in dialogue.
-- Only two Groq calls are made per video (transcription and translation). A 429 backoff shows `حد Groq — انتظار Ns` instead of an unexplained countdown.
+- The normal path makes two Groq calls per video (transcription and translation). Only a line that comes back missing or untranslated is retried. A 429 backoff shows `حد Groq — انتظار Ns` instead of an unexplained countdown.
 - Translation responses must contain every item. A missing or still-English line is retried once; if it still fails, the original line is shown and the final alert reports how many lines could not be translated.
 - Subtitle timing uses absolute audio presentation timestamps (not timestamps relative to the first sample) plus a 0.25s display delay. Long-press the button and choose `تأخير الترجمة` to tune it if subtitles still lead or lag the speech.
 - Subtitles use a 14–16 pt medium font, at most three lines, and a compact translucent background.
