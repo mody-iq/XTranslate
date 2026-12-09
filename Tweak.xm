@@ -1142,7 +1142,7 @@ static NSArray<NSString *> *XTRefineBatch(NSArray<NSString *> *texts,
     return nil;
 }
 
-static NSArray<NSString *> *XTRefineTexts(NSArray<NSString *> *source,
+static NSArray<NSString *> *__attribute__((unused)) XTRefineTexts(NSArray<NSString *> *source,
                                           NSArray<NSString *> *translated,
                                           BOOL (^isCancelled)(void),
                                           void (^progress)(NSInteger, NSInteger),
@@ -1190,7 +1190,7 @@ static NSArray<NSString *> *XTRefineTexts(NSArray<NSString *> *source,
     return out;
 }
 
-static BOOL XTAssignSpeakers(NSMutableArray<NSDictionary *> *segments,
+static BOOL __attribute__((unused)) XTAssignSpeakers(NSMutableArray<NSDictionary *> *segments,
                              BOOL (^isCancelled)(void),
                              NSError **error) {
     if (!segments.count) return YES;
