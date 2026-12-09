@@ -1693,7 +1693,9 @@ static void XTAssignSpeakersFromVoice(NSMutableArray<NSDictionary *> *segments) 
 @property (nonatomic, strong) AVPlayerLayer *layer;
 @property (nonatomic, strong) UIWindow *window;
 @property (nonatomic, assign) CGFloat score;
+@property (nonatomic, assign) CGFloat visibleRatio;
 @property (nonatomic, assign) BOOL inPresented;
+@property (nonatomic, assign) BOOL fullScreen;
 @end
 
 @implementation XTPlayerHit
@@ -1752,6 +1754,11 @@ static void XTScanLayers(CALayer *layer, UIWindow *window, XTPlayerHit **best) {
                 score = rect.size.width * rect.size.height;
             }
             CGFloat windowArea = window.bounds.size.width * window.bounds.size.height;
+            CGRect visibleRect = CGRectIntersection(rect, window.bounds);
+            CGFloat visibleRatio = 0;
+            if (windowArea > 0 && !CGRectIsNull(visibleRect) && !CGRectIsEmpty(visibleRect)) {
+                visibleRatio = (visibleRect.size.width * visibleRect.size.height) / windowArea;
+            }
             if (windowArea > 0 && score > windowArea * 0.5) score += 2e8;
             if (visible) score += 1e9;
             if (inPresented) score += 2e9;
@@ -1768,7 +1775,9 @@ static void XTScanLayers(CALayer *layer, UIWindow *window, XTPlayerHit **best) {
                 hit.layer = playerLayer;
                 hit.window = window;
                 hit.score = score;
+                hit.visibleRatio = visibleRatio;
                 hit.inPresented = inPresented;
+                hit.fullScreen = inPresented || visibleRatio >= 0.60 || window.windowLevel > UIWindowLevelNormal;
                 *best = hit;
             }
         }
@@ -1850,8 +1859,9 @@ static void XTStatus(NSString *text) {
             : [NSString stringWithFormat:@"ترجمة الفيديو، %@", value];
         if (!gStatusLabel) return;
         gStatusLabel.text = value;
-        gStatusLabel.hidden = idle;
-        if (!idle) {
+        BOOL visible = gHit != nil && gHit.fullScreen;
+        gStatusLabel.hidden = idle || !visible;
+        if (!gStatusLabel.hidden) {
             [gStatusLabel sizeToFit];
             gStatusLabel.layer.cornerRadius = CGRectGetHeight(gStatusLabel.bounds) / 2.0;
         }
@@ -2255,7 +2265,14 @@ static void XTEnsureOverlay(void) {
         if (!host) return;
 
         BOOL hasVideo = gHit != nil;
-        gButton.hidden = NO;
+        BOOL showOverlay = hasVideo && gHit.fullScreen;
+        gButton.hidden = !showOverlay;
+        if (!showOverlay) {
+            gStatusLabel.hidden = YES;
+            gLabel.hidden = YES;
+        } else if (gStatusLabel.text.length && ![gStatusLabel.text isEqualToString:@"ترجم"]) {
+            gStatusLabel.hidden = NO;
+        }
 
         if (gHostWindow != host) {
             [gButton removeFromSuperview];
@@ -3600,18 +3617,24 @@ static void XTCancelWork(void) {
         XTPlayerHit *hit = XTFindPlayer();
         if (hit) {
             AVPlayerItem *currentItem = hit.player.currentItem;
+            if (!hit.fullScreen) {
+                gSubs = nil;
+                gLabel.hidden = YES;
+            }
             if (!gHit || gHit.player != hit.player || gItem != currentItem) {
                 gHit = hit;
                 gItem = currentItem;
                 gSubs = nil;
                 gLabel.hidden = YES;
                 AVAsset *asset = currentItem.asset;
-                XTLog(@"selected player layer=%@ window=%@ level=%.0f rate=%.2f presented=%d itemStatus=%ld asset=%@ url=%@ audioTracks=%lu protected=%d",
+                XTLog(@"selected player layer=%@ window=%@ level=%.0f rate=%.2f presented=%d full=%d ratio=%.2f itemStatus=%ld asset=%@ url=%@ audioTracks=%lu protected=%d",
                       NSStringFromClass(hit.layer.class),
                       NSStringFromClass(hit.window.class),
                       hit.window.windowLevel,
                       hit.player.rate,
                       hit.inPresented,
+                      hit.fullScreen,
+                      hit.visibleRatio,
                       (long)currentItem.status,
                       NSStringFromClass(asset.class),
                       [asset isKindOfClass:AVURLAsset.class] ? ((AVURLAsset *)asset).URL : nil,

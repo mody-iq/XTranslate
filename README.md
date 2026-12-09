@@ -4,7 +4,7 @@ Arabic subtitles for videos inside the X (Twitter) app, without leaving the app.
 
 ## What it does
 
-- Adds a compact circular glass button with a translate glyph over the video; it stays small and shows a tiny status chip only while it is working.
+- Adds a compact circular glass button with a translate glyph over the video; it appears only when a video is opened (not on the home timeline) and shows a tiny status chip only while it is working.
 - Reads the audio of the video that is currently playing (MP4, HLS, TS or a local file) through AVFoundation.
 - Splits long audio into safe chunks, transcribes each chunk with Groq Whisper, translates the segments to Arabic, and shows them synchronised with playback.
 - Caches the result per video, so the second run is instant and does not call the API again.
