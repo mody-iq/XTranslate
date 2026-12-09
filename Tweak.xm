@@ -85,6 +85,15 @@ static BOOL XTContainsArabic(NSString *text) {
     return NO;
 }
 
+static BOOL XTContainsLatin(NSString *text) {
+    if (![text isKindOfClass:NSString.class]) return NO;
+    for (NSUInteger i = 0; i < text.length; i++) {
+        unichar c = [text characterAtIndex:i];
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) return YES;
+    }
+    return NO;
+}
+
 static UIColor *XTSpeakerColor(NSInteger speaker) {
     switch (speaker % 4) {
         case 0: return UIColor.whiteColor;
@@ -998,31 +1007,38 @@ static NSArray<NSString *> *XTTranslateBatchFormat(NSArray<NSString *> *texts,
             if (![item isKindOfClass:NSDictionary.class]) continue;
             id index = ((NSDictionary *)item)[@"i"];
             NSString *text = ((NSDictionary *)item)[@"t"];
-            if (![text isKindOfClass:NSString.class]) continue;
+            if (![text isKindOfClass:NSString.class] || !text.length) continue;
             NSInteger value = -1;
             if ([index isKindOfClass:NSNumber.class]) value = [index integerValue];
             else if ([index isKindOfClass:NSString.class]) value = [(NSString *)index integerValue];
             if (value >= 0 && value < (NSInteger)texts.count) map[@(value)] = text;
         }
-        NSMutableArray<NSString *> *out = [NSMutableArray arrayWithCapacity:texts.count];
-        for (NSUInteger i = 0; i < texts.count; i++) {
-            NSString *text = map[@(i)];
-            [out addObject:text.length ? text : texts[i]];
+        if (map.count != texts.count) {
+            if (error) *error = XTError([NSString stringWithFormat:@"رد الترجمة ناقص (%lu/%lu).",
+                                         (unsigned long)map.count, (unsigned long)texts.count]);
+            return nil;
         }
+        NSMutableArray<NSString *> *out = [NSMutableArray arrayWithCapacity:texts.count];
+        for (NSUInteger i = 0; i < texts.count; i++) [out addObject:map[@(i)]];
         return out;
     }
 
     // Backward-compatible shape: {"t": ["...", "..."]}
     NSArray *legacy = ((NSDictionary *)parsed)[@"t"];
     if ([legacy isKindOfClass:NSArray.class]) {
+        if (legacy.count < texts.count) {
+            if (error) *error = XTError([NSString stringWithFormat:@"رد الترجمة ناقص (%lu/%lu).",
+                                         (unsigned long)legacy.count, (unsigned long)texts.count]);
+            return nil;
+        }
         NSMutableArray<NSString *> *out = [NSMutableArray arrayWithCapacity:texts.count];
         for (NSUInteger i = 0; i < texts.count; i++) {
-            id text = i < legacy.count ? legacy[i] : nil;
-            if ([text isKindOfClass:NSString.class] && [(NSString *)text length]) {
-                [out addObject:text];
-            } else {
-                [out addObject:texts[i]];
+            id text = legacy[i];
+            if (![text isKindOfClass:NSString.class] || ![(NSString *)text length]) {
+                if (error) *error = XTError(@"رد الترجمة يحتوي سطراً فارغاً.");
+                return nil;
             }
+            [out addObject:text];
         }
         return out;
     }
@@ -1084,10 +1100,10 @@ static NSArray<NSString *> *XTTranslateTexts(NSArray<NSString *> *texts,
         NSUInteger contextEnd = MIN(texts.count, offset + range.length + 2);
         NSString *context = [[texts subarrayWithRange:NSMakeRange(contextStart, contextEnd - contextStart)]
                              componentsJoinedByString:@"\n"];
-        NSArray<NSNumber *> *batchSpeakers = speakerIDs
+        NSArray<NSNumber *> *batchSpeakers = (speakerIDs.count >= NSMaxRange(range))
             ? [speakerIDs subarrayWithRange:range]
             : nil;
-        NSArray<NSString *> *batchGenders = genders
+        NSArray<NSString *> *batchGenders = (genders.count >= NSMaxRange(range))
             ? [genders subarrayWithRange:range]
             : nil;
         NSError *batchError = nil;
@@ -1101,7 +1117,38 @@ static NSArray<NSString *> *XTTranslateTexts(NSArray<NSString *> *texts,
         }
 
         if (translated.count == batch.count) {
-            [out addObjectsFromArray:translated];
+            NSMutableArray<NSString *> *checked = [NSMutableArray arrayWithCapacity:batch.count];
+            for (NSUInteger j = 0; j < batch.count; j++) {
+                NSString *source = batch[j];
+                NSString *dest = translated[j];
+                BOOL sentence = [source rangeOfCharacterFromSet:
+                                 NSCharacterSet.whitespaceCharacterSet].location != NSNotFound;
+                BOOL needsRetry = (sentence && source.length >= 8 &&
+                                   !XTContainsArabic(source) && XTContainsLatin(source) &&
+                                   (!XTContainsArabic(dest) || [dest isEqualToString:source]));
+                if (needsRetry && !(isCancelled && isCancelled())) {
+                    NSArray *oneSpeakers = batchSpeakers ? @[batchSpeakers[j]] : nil;
+                    NSArray *oneGenders = batchGenders ? @[batchGenders[j]] : nil;
+                    NSError *oneError = nil;
+                    NSArray *one = XTTranslateBatch(@[source], oneSpeakers, oneGenders,
+                                                    context, videoContext, isCancelled, &oneError);
+                    if (one.count == 1) {
+                        NSString *fixed = one.firstObject;
+                        if ([fixed isKindOfClass:NSString.class] && fixed.length &&
+                            (XTContainsArabic(fixed) || !XTContainsLatin(source))) {
+                            dest = fixed;
+                        }
+                    }
+                }
+                if (sentence && source.length >= 8 &&
+                    !XTContainsArabic(source) && XTContainsLatin(source) &&
+                    (!XTContainsArabic(dest) || [dest isEqualToString:source])) {
+                    failed++;
+                    XTLog(@"untranslated line after retry: %@", source);
+                }
+                [checked addObject:dest ?: source];
+            }
+            [out addObjectsFromArray:checked];
         } else {
             [out addObjectsFromArray:batch];
             failed += (NSInteger)batch.count;
@@ -1356,7 +1403,7 @@ static NSDictionary *XTVoiceFeature(NSData *pcm, double start, double end) {
     if (pcm.length < 3200) return nil;
     const int16_t *samples = (const int16_t *)pcm.bytes;
     NSUInteger total = pcm.length / sizeof(int16_t);
-    double analysisEnd = MIN(end, start + 4.0);
+    double analysisEnd = MIN(end, start + 2.5);
     NSUInteger first = (NSUInteger)MAX(0.0, start * XTSampleRate);
     NSUInteger last = (NSUInteger)MIN((double)total, analysisEnd * XTSampleRate);
     const NSUInteger frame = 480;   // 30 ms
@@ -1548,6 +1595,10 @@ static void XTAssignSpeakersFromVoice(NSMutableArray<NSDictionary *> *segments) 
 
     double rawF0A = 0;
     double rawF0B = 0;
+    double rawMinA = DBL_MAX;
+    double rawMaxA = 0;
+    double rawMinB = DBL_MAX;
+    double rawMaxB = 0;
     NSUInteger rawCountA = 0;
     NSUInteger rawCountB = 0;
     for (NSUInteger j = 0; j < validCount; j++) {
@@ -1555,18 +1606,28 @@ static void XTAssignSpeakersFromVoice(NSMutableArray<NSDictionary *> *segments) 
         if (assignment[j].integerValue == 0) {
             rawF0A += value;
             rawCountA++;
+            rawMinA = MIN(rawMinA, value);
+            rawMaxA = MAX(rawMaxA, value);
         } else {
             rawF0B += value;
             rawCountB++;
+            rawMinB = MIN(rawMinB, value);
+            rawMaxB = MAX(rawMaxB, value);
         }
     }
     double pitchRatio = 1;
+    BOOL separatedRanges = NO;
     if (rawCountA && rawCountB) {
         double meanA = rawF0A / (double)rawCountA;
         double meanB = rawF0B / (double)rawCountB;
         pitchRatio = exp(fabs(meanA - meanB));
+        double lowMax = meanA < meanB ? rawMaxA : rawMaxB;
+        double highMin = meanA < meanB ? rawMinB : rawMinA;
+        double boundary = (lowMax + highMin) / 2.0;
+        separatedRanges = (highMin > lowMax && (highMin - lowMax) > 0.06 * boundary);
     }
-    BOOL twoSpeakers = (pitchRatio >= 1.25 &&
+    BOOL twoSpeakers = (pitchRatio >= 1.30 &&
+                        separatedRanges &&
                         between > 1.8 * within &&
                         rawCountA >= 2 &&
                         rawCountB >= 2);
