@@ -2223,6 +2223,7 @@ static void XTCreateOverlayIfNeeded(void) {
     gSpinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
     gSpinner.color = UIColor.whiteColor;
     gSpinner.hidesWhenStopped = YES;
+    gSpinner.userInteractionEnabled = NO;
     gSpinner.frame = CGRectMake(0, 0, 20, 20);
     gSpinner.center = CGPointMake(17, 17);
     gSpinner.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin | UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleBottomMargin;
