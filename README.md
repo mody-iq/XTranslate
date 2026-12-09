@@ -42,6 +42,7 @@ Arabic subtitles for videos inside the X (Twitter) app, without leaving the app.
 - Short Whisper segments are merged into sentences before translation, and each translation batch receives neighboring lines as context. A second Arabic editor pass then improves grammar and fluency while keeping each item's timing.
 - Subtitle timing uses absolute audio presentation timestamps (not timestamps relative to the first sample) plus a 0.25s display delay. Long-press the button and choose `تأخير الترجمة` to tune it if subtitles still lead or lag the speech.
 - Subtitles use a 14–16 pt medium font, at most three lines, and a compact translucent background.
+- `فصل المتحدثين` assigns each line to speaker 0/1/2 from the transcript, pauses, questions and answers. Rapid two-person exchanges become movie-style cues with `-` prefixes and distinct colors; a single speaker keeps one plain line. Long-press the button to toggle it off if the assignment is wrong.
 - Transient HTTP failures (429/5xx/timeouts) are retried with exponential backoff. A 401 shows the key dialog.
 - Results are cached in `Library/Caches/XTranslate/`.
 
@@ -52,6 +53,7 @@ Arabic subtitles for videos inside the X (Twitter) app, without leaving the app.
 - HLS audio protected with DRM/SAMPLE-AES cannot be exported by AVFoundation.
 - Groq free-tier limits apply (25 MB per request, daily/minute quotas). The chunking keeps requests under the size limit; rate-limit errors are retried, then reported.
 - The translation model must be available on your Groq account. If not, the alert shows the HTTP error; change the `@"model"` value in `Tweak.xm` if needed.
+- Speaker separation is inferred from the transcript, pauses, and question/answer turns, not from voice biometrics. Very similar voices or overlapping speech may be assigned to the wrong speaker; long-press the button and turn `فصل المتحدثين` off if needed.
 
 ## Build
 

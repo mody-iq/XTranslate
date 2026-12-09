@@ -26,7 +26,8 @@ static NSString *const XTFallbackKeyDefaults = @"XTGroqKeyFallback";
 static NSString *const XTButtonCenterDefaults = @"XTButtonCenter";
 static NSString *const XTButtonRelativeDefaults = @"XTButtonRelative";
 static NSString *const XTSubtitleDelayDefaults = @"XTSubtitleDelay";
-static NSString *const XTCacheVersion = @"4";
+static NSString *const XTEnableSpeakersDefaults = @"XTEnableSpeakers";
+static NSString *const XTCacheVersion = @"5";
 
 static const NSTimeInterval XTChunkSeconds = 480.0;      // 8 minutes -> ~15 MB WAV
 static const NSUInteger XTSampleRate = 16000;
@@ -66,6 +67,11 @@ static NSTimeInterval XTSubtitleDelayValue(void) {
     return [value isKindOfClass:NSNumber.class] ? [value doubleValue] : XTSubtitleDelay;
 }
 
+static BOOL XTEnableSpeakersValue(void) {
+    id value = [NSUserDefaults.standardUserDefaults objectForKey:XTEnableSpeakersDefaults];
+    return value ? [value boolValue] : YES;
+}
+
 static NSString *XTTrim(NSString *text) {
     return [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
 }
@@ -77,6 +83,15 @@ static BOOL XTContainsArabic(NSString *text) {
         if (c >= 0x0600 && c <= 0x06FF) return YES;
     }
     return NO;
+}
+
+static UIColor *XTSpeakerColor(NSInteger speaker) {
+    switch (speaker % 4) {
+        case 0: return UIColor.whiteColor;
+        case 1: return [UIColor colorWithRed:1.0 green:0.82 blue:0.25 alpha:1.0];
+        case 2: return [UIColor colorWithRed:0.45 green:0.85 blue:1.0 alpha:1.0];
+        default: return [UIColor colorWithRed:0.55 green:1.0 blue:0.60 alpha:1.0];
+    }
 }
 
 static NSString *XTNormalizeKey(NSString *key) {
@@ -1166,6 +1181,115 @@ static NSArray<NSString *> *XTRefineTexts(NSArray<NSString *> *source,
     return out;
 }
 
+static BOOL XTAssignSpeakers(NSMutableArray<NSDictionary *> *segments,
+                             BOOL (^isCancelled)(void),
+                             NSError **error) {
+    if (!segments.count) return YES;
+
+    NSMutableArray *items = [NSMutableArray arrayWithCapacity:segments.count];
+    for (NSUInteger i = 0; i < segments.count; i++) {
+        NSDictionary *segment = segments[i];
+        double start = [segment[@"s"] doubleValue];
+        double previousEnd = i > 0 ? [segments[i - 1][@"e"] doubleValue] : start;
+        double gap = MAX(0.0, start - previousEnd);
+        [items addObject:@{
+            @"i": @(i),
+            @"t": segment[@"t"] ?: @"",
+            @"g": @(gap)
+        }];
+    }
+    NSData *userData = [NSJSONSerialization dataWithJSONObject:@{@"items": items} options:0 error:nil];
+    NSString *userJSON = [[NSString alloc] initWithData:userData encoding:NSUTF8StringEncoding] ?: @"{\"items\":[]}";
+
+    NSString *system =
+        @"You analyze a transcript of a video conversation. Assign each line to a speaker. "
+        @"Use 0 for the first/main speaker, 1 for the second, 2 for a third. "
+        @"If it is a monologue or you cannot tell, use 0 for every line. "
+        @"If it is clearly a conversation, use at least two speaker labels; do not put every line under 0. "
+        @"Use turn-taking, questions and answers, names, content, and the \"g\" value "
+        @"(silence before the line in seconds; a new speaker often starts after a pause). "
+        @"Do not translate or rewrite. Return only JSON: {\"speakers\":[0,1,...]} with exactly N integers.";
+
+    NSDictionary *payload = @{
+        @"model": @"openai/gpt-oss-120b",
+        @"temperature": @0,
+        @"max_completion_tokens": @4096,
+        @"response_format": @{@"type": @"json_object"},
+        @"messages": @[
+            @{@"role": @"system", @"content": system},
+            @{@"role": @"user", @"content": userJSON}
+        ]
+    };
+    NSData *body = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+    NSMutableURLRequest *request = XTAPIRequest(@"chat/completions");
+    request.HTTPBody = body;
+
+    BOOL success = NO;
+    do {
+        NSHTTPURLResponse *response = nil;
+        NSError *requestError = nil;
+        NSData *data = XTRequestWithRetry(request, nil, XTTranslateTimeout,
+                                          isCancelled, &response, &requestError);
+        if (!data) {
+            if (error) *error = requestError;
+            break;
+        }
+        id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        NSArray *choices = [json isKindOfClass:NSDictionary.class] ? ((NSDictionary *)json)[@"choices"] : nil;
+        id firstChoice = [choices isKindOfClass:NSArray.class] && choices.count ? choices.firstObject : nil;
+        id message = [firstChoice isKindOfClass:NSDictionary.class] ? ((NSDictionary *)firstChoice)[@"message"] : nil;
+        NSString *content = [message isKindOfClass:NSDictionary.class] ? ((NSDictionary *)message)[@"content"] : nil;
+        if (![content isKindOfClass:NSString.class] || !content.length) {
+            if (error) *error = XTError(@"رد فارغ من تحديد المتحدثين.");
+            break;
+        }
+        content = XTStripFences(content);
+        id parsed = [NSJSONSerialization JSONObjectWithData:[content dataUsingEncoding:NSUTF8StringEncoding]
+                                                    options:0 error:nil];
+        if (![parsed isKindOfClass:NSDictionary.class] && ![parsed isKindOfClass:NSArray.class]) {
+            NSString *candidate = XTExtractJSONObject(content);
+            if (![candidate isEqualToString:content]) {
+                parsed = [NSJSONSerialization JSONObjectWithData:[candidate dataUsingEncoding:NSUTF8StringEncoding]
+                                                         options:0 error:nil];
+            }
+        }
+        NSArray *speakers = nil;
+        if ([parsed isKindOfClass:NSDictionary.class]) {
+            speakers = ((NSDictionary *)parsed)[@"speakers"];
+            if (![speakers isKindOfClass:NSArray.class]) speakers = ((NSDictionary *)parsed)[@"labels"];
+        } else if ([parsed isKindOfClass:NSArray.class]) {
+            speakers = parsed;
+        }
+        if (![speakers isKindOfClass:NSArray.class] || speakers.count != segments.count) {
+            if (error) *error = XTError(@"رد تحديد المتحدثين لا يطابق عدد الأسطر.");
+            break;
+        }
+
+        for (NSUInteger i = 0; i < segments.count; i++) {
+            id value = speakers[i];
+            NSInteger speaker = 0;
+            if ([value isKindOfClass:NSNumber.class]) speaker = [value integerValue];
+            else if ([value isKindOfClass:NSString.class]) speaker = [(NSString *)value integerValue];
+            if (speaker < 0) speaker = 0;
+            if (speaker > 3) speaker = 3;
+            NSMutableDictionary *updated = [segments[i] mutableCopy];
+            updated[@"sp"] = @(speaker);
+            segments[i] = updated;
+        }
+        success = YES;
+    } while (0);
+
+    if (!success) {
+        for (NSUInteger i = 0; i < segments.count; i++) {
+            if (segments[i][@"sp"]) continue;
+            NSMutableDictionary *updated = [segments[i] mutableCopy];
+            updated[@"sp"] = @0;
+            segments[i] = updated;
+        }
+    }
+    return success;
+}
+
 #pragma mark - Player discovery
 
 @interface XTPlayerHit : NSObject
@@ -1436,6 +1560,15 @@ static void XTShowMenu(void) {
                            (validationError.localizedDescription ?: @"المفتاح غير صالح."), nil);
                 });
             });
+        }]];
+
+        BOOL speakersOn = XTEnableSpeakersValue();
+        [sheet addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"فصل المتحدثين: %@",
+                                                          speakersOn ? @"مفعّل" : @"متوقف"]
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *action) {
+            [NSUserDefaults.standardUserDefaults setBool:!speakersOn
+                                                  forKey:XTEnableSpeakersDefaults];
         }]];
 
         [sheet addAction:[UIAlertAction actionWithTitle:@"تأخير الترجمة"
@@ -2574,6 +2707,26 @@ static void XTProcessAsset(AVAsset *asset,
         return NSOrderedSame;
     }];
 
+    if (XTEnableSpeakersValue()) {
+        XTMain(^{
+            if (gGeneration.load() == generation) XTStatus(@"تحديد المتحدثين...");
+        });
+        NSError *speakerError = nil;
+        if (!XTAssignSpeakers(allSegments, isCancelled, &speakerError)) {
+            if (isCancelled()) {
+                XTFinishFailure(XTError(@"تم الإلغاء."), generation, tempDirectory);
+                return;
+            }
+            XTLog(@"speaker assignment failed: %@", speakerError.localizedDescription ?: @"unknown");
+        }
+    } else {
+        for (NSUInteger i = 0; i < allSegments.count; i++) {
+            NSMutableDictionary *updated = [allSegments[i] mutableCopy];
+            updated[@"sp"] = @0;
+            allSegments[i] = updated;
+        }
+    }
+
     NSMutableArray<NSDictionary *> *mergedSegments = [NSMutableArray array];
     for (NSDictionary *segment in allSegments) {
         NSDictionary *last = mergedSegments.lastObject;
@@ -2582,7 +2735,9 @@ static void XTProcessAsset(AVAsset *asset,
             double combined = [segment[@"e"] doubleValue] - [last[@"s"] doubleValue];
             NSString *lastText = last[@"t"] ?: @"";
             NSString *nextText = segment[@"t"] ?: @"";
-            if (gap <= 0.35 && combined <= 6.0 &&
+            NSInteger lastSpeaker = [last[@"sp"] integerValue];
+            NSInteger nextSpeaker = [segment[@"sp"] integerValue];
+            if (lastSpeaker == nextSpeaker && gap <= 0.35 && combined <= 6.0 &&
                 lastText.length + nextText.length <= 150) {
                 mergedSegments[mergedSegments.count - 1] = @{
                     @"s": last[@"s"],
@@ -2643,19 +2798,59 @@ static void XTProcessAsset(AVAsset *asset,
         NSDictionary *segment = allSegments[i];
         NSString *text = i < translated.count ? translated[i] : segment[@"t"];
         if (![text isKindOfClass:NSString.class] || !text.length) text = segment[@"t"];
-        [subs addObject:@{@"s": segment[@"s"], @"e": segment[@"e"], @"t": text ?: @""}];
+        [subs addObject:@{
+            @"s": segment[@"s"],
+            @"e": segment[@"e"],
+            @"sp": segment[@"sp"] ?: @0,
+            @"t": text ?: @""
+        }];
     }
+
+    NSMutableArray<NSDictionary *> *displaySubs = [NSMutableArray arrayWithCapacity:subs.count];
+    for (NSDictionary *sub in subs) {
+        NSDictionary *last = displaySubs.lastObject;
+        if (last) {
+            NSArray *lastLines = last[@"lines"];
+            NSInteger lastSpeaker = [last[@"sp"] integerValue];
+            NSInteger speaker = [sub[@"sp"] integerValue];
+            if ([lastLines isKindOfClass:NSArray.class] && lastLines.count == 1 && lastSpeaker != speaker) {
+                double gap = [sub[@"s"] doubleValue] - [last[@"e"] doubleValue];
+                double combined = [sub[@"e"] doubleValue] - [last[@"s"] doubleValue];
+                NSString *lastText = lastLines.firstObject[@"t"] ?: @"";
+                NSString *nextText = sub[@"t"] ?: @"";
+                if (gap <= 0.6 && combined <= 7.0 && lastText.length + nextText.length <= 100) {
+                    displaySubs[displaySubs.count - 1] = @{
+                        @"s": last[@"s"],
+                        @"e": sub[@"e"],
+                        @"sp": last[@"sp"],
+                        @"lines": @[
+                            @{@"sp": last[@"sp"], @"t": lastText},
+                            @{@"sp": sub[@"sp"], @"t": nextText}
+                        ]
+                    };
+                    continue;
+                }
+            }
+        }
+        [displaySubs addObject:@{
+            @"s": sub[@"s"],
+            @"e": sub[@"e"],
+            @"sp": sub[@"sp"] ?: @0,
+            @"lines": @[@{@"sp": sub[@"sp"] ?: @0, @"t": sub[@"t"] ?: @""}]
+        }];
+    }
+    XTLog(@"display cues %lu -> %lu", (unsigned long)subs.count, (unsigned long)displaySubs.count);
 
     if (cacheKey.length && failedChunks == 0 && translationFailures == 0) {
         XTCacheSave(cacheKey, @{
             @"v": XTCacheVersion,
-            @"subs": subs,
+            @"subs": displaySubs,
             @"failedChunks": @(failedChunks),
             @"translationFailures": @(translationFailures)
         });
     }
 
-    XTFinishSuccess(subs, cacheKey, item, generation, translationFailures, failedChunks, tempDirectory);
+    XTFinishSuccess(displaySubs, cacheKey, item, generation, translationFailures, failedChunks, tempDirectory);
 }
 
 static void XTStartTranslation(void) {
@@ -2705,7 +2900,9 @@ static void XTStartTranslation(void) {
                 NSString *stableURL = components.URL.absoluteString ?: url.absoluteString;
                 double duration = CMTimeGetSeconds(asset.duration);
                 if (isfinite(duration) && duration > 0) {
-                    cacheKey = XTSHA256([NSString stringWithFormat:@"%@|%.2f|%@", stableURL, duration, XTCacheVersion]);
+                    cacheKey = XTSHA256([NSString stringWithFormat:@"%@|%.2f|%@|%d",
+                                         stableURL, duration, XTCacheVersion,
+                                         XTEnableSpeakersValue() ? 1 : 0]);
                 }
             }
         }
@@ -2903,7 +3100,7 @@ static void XTCancelWork(void) {
     }
     if (now < 0) now = 0;
 
-    NSString *text = nil;
+    NSDictionary *matched = nil;
     NSUInteger low = 0;
     NSUInteger high = gSubs.count;
     while (low < high) {
@@ -2916,22 +3113,72 @@ static void XTCancelWork(void) {
         } else if (now > end) {
             low = mid + 1;
         } else {
-            text = sub[@"t"];
+            matched = sub;
             break;
         }
     }
 
-    if (![text isKindOfClass:NSString.class] || !text.length) {
+    if (!matched) {
         gLabel.hidden = YES;
         return;
     }
 
-    if (![gLabel.text isEqualToString:text]) {
-        gLabel.text = text;
+    NSArray *lines = matched[@"lines"];
+    BOOL multiple = [lines isKindOfClass:NSArray.class] && lines.count > 1;
+    NSString *plain = nil;
+    if ([lines isKindOfClass:NSArray.class] && lines.count) {
+        NSMutableArray<NSString *> *parts = [NSMutableArray arrayWithCapacity:lines.count];
+        for (NSDictionary *line in lines) {
+            NSString *lineText = line[@"t"] ?: @"";
+            [parts addObject:multiple ? [@"- " stringByAppendingString:lineText] : lineText];
+        }
+        plain = [parts componentsJoinedByString:@"\n"];
+    } else {
+        plain = matched[@"t"];
+    }
+
+    if (![plain isKindOfClass:NSString.class] || !plain.length) {
+        gLabel.hidden = YES;
+        return;
+    }
+
+    if (![gLabel.text isEqualToString:plain]) {
         CGRect videoRect = XTVideoRectInWindow(gHostWindow);
         CGFloat videoHeight = CGRectIsNull(videoRect) ? gHostWindow.bounds.size.height : videoRect.size.height;
         CGFloat fontSize = videoHeight > 500 ? 16 : (videoHeight > 300 ? 15 : 14);
-        gLabel.font = [UIFont systemFontOfSize:fontSize weight:UIFontWeightMedium];
+        UIFont *font = [UIFont systemFontOfSize:fontSize weight:UIFontWeightMedium];
+        gLabel.font = font;
+
+        if ([lines isKindOfClass:NSArray.class] && lines.count) {
+            NSMutableParagraphStyle *paragraph = [NSMutableParagraphStyle new];
+            paragraph.alignment = NSTextAlignmentCenter;
+            paragraph.lineBreakMode = NSLineBreakByWordWrapping;
+            NSMutableAttributedString *attributed = [[NSMutableAttributedString alloc] init];
+            for (NSUInteger i = 0; i < lines.count; i++) {
+                NSDictionary *line = lines[i];
+                NSString *lineText = line[@"t"] ?: @"";
+                if (multiple) lineText = [@"- " stringByAppendingString:lineText];
+                UIColor *color = XTSpeakerColor([line[@"sp"] integerValue]);
+                NSAttributedString *part = [[NSAttributedString alloc] initWithString:lineText
+                    attributes:@{
+                        NSFontAttributeName: font,
+                        NSForegroundColorAttributeName: color,
+                        NSParagraphStyleAttributeName: paragraph
+                    }];
+                [attributed appendAttributedString:part];
+                if (i + 1 < lines.count) {
+                    [attributed appendAttributedString:[[NSAttributedString alloc] initWithString:@"\n"
+                        attributes:@{
+                            NSFontAttributeName: font,
+                            NSParagraphStyleAttributeName: paragraph
+                        }]];
+                }
+            }
+            gLabel.attributedText = attributed;
+        } else {
+            gLabel.text = plain;
+            gLabel.textColor = XTSpeakerColor([matched[@"sp"] integerValue]);
+        }
     }
     gLabel.hidden = NO;
     [self layoutLabel];
