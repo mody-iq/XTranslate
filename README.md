@@ -41,10 +41,11 @@ Arabic subtitles for videos inside the X (Twitter) app, without leaving the app.
 - Translation uses `openai/gpt-oss-120b` with a strict JSON schema and per-item indices, so the Arabic text cannot be reordered silently. It falls back to `json_object` if the schema is rejected.
 - Short Whisper segments are merged into sentences before translation, and each translation batch receives neighboring lines plus the visible post caption as context.
 - The translation prompt treats the transcript as potentially misheard: it corrects similar-sounding words (for example `breathe` vs `breed`) from the post context and refuses to translate nonsense literally.
+- Each translation item also carries its speaker id and estimated voice gender, so Arabic pronouns and verb agreement stay consistent in dialogue.
 - Only two Groq calls are made per video (transcription and translation). A 429 backoff shows `حد Groq — انتظار Ns` instead of an unexplained countdown.
 - Subtitle timing uses absolute audio presentation timestamps (not timestamps relative to the first sample) plus a 0.25s display delay. Long-press the button and choose `تأخير الترجمة` to tune it if subtitles still lead or lag the speech.
 - Subtitles use a 14–16 pt medium font, at most three lines, and a compact translucent background.
-- `فصل المتحدثين` uses a local pause/question heuristic to assign lines to speaker 0/1; rapid two-person exchanges become movie-style cues with `-` prefixes and distinct colors; a single speaker keeps one plain line. Long-press the button to toggle it off if the assignment is wrong.
+- `فصل المتحدثين` clusters a pitch/zero-crossing fingerprint from each spoken segment across the whole video. Speaker ids are global, so a line keeps its color and never flips to the other speaker on a pause. Rapid two-person exchanges become movie-style cues with `-` prefixes and distinct colors; a single speaker keeps one plain line. Long-press the button to toggle it off if the assignment is wrong.
 - Transient HTTP failures (429/5xx/timeouts) are retried with exponential backoff. A 401 shows the key dialog.
 - Results are cached in `Library/Caches/XTranslate/`.
 
@@ -55,7 +56,7 @@ Arabic subtitles for videos inside the X (Twitter) app, without leaving the app.
 - HLS audio protected with DRM/SAMPLE-AES cannot be exported by AVFoundation.
 - Groq free-tier limits apply (25 MB per request, daily/minute quotas). The chunking keeps requests under the size limit; rate-limit errors are retried, then reported.
 - The translation model must be available on your Groq account. If not, the alert shows the HTTP error; change the `@"model"` value in `Tweak.xm` if needed.
-- Speaker separation is inferred from the transcript, pauses, and question/answer turns, not from voice biometrics. Very similar voices or overlapping speech may be assigned to the wrong speaker; long-press the button and turn `فصل المتحدثين` off if needed.
+- Speaker separation clusters pitch and zero-crossing fingerprints, not voice biometrics. Two speakers with very similar pitch (for example two men, or two women with close voices) may be treated as one speaker; overlapping speech or loud music can still move a line. Long-press the button and turn `فصل المتحدثين` off if needed.
 
 ## Build
 

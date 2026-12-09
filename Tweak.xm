@@ -27,7 +27,7 @@ static NSString *const XTButtonCenterDefaults = @"XTButtonCenter";
 static NSString *const XTButtonRelativeDefaults = @"XTButtonRelative";
 static NSString *const XTSubtitleDelayDefaults = @"XTSubtitleDelay";
 static NSString *const XTEnableSpeakersDefaults = @"XTEnableSpeakers";
-static NSString *const XTCacheVersion = @"6";
+static NSString *const XTCacheVersion = @"7";
 
 static const NSTimeInterval XTChunkSeconds = 480.0;      // 8 minutes -> ~15 MB WAV
 static const NSUInteger XTSampleRate = 16000;
@@ -849,6 +849,7 @@ static NSString *XTTranslationSystemPrompt(BOOL useSchema) {
         @"Use consistent terminology. Keep names, numbers, and formatting. "
         @"The \"context\" field is only for understanding; do not translate it. "
         @"The \"video_context\" field is the post caption or visible on-screen text; use it only to resolve ambiguous or misheard lines, and do not translate it. "
+        @"The \"speakers\" array is parallel to \"items\" and gives each item's speaker id; \"genders\" is parallel and gives that item's estimated voice gender. Use them only for pronouns, verb agreement, and tone, and never translate or mention them. "
         @"If a source line is already Arabic, keep it in Arabic and only fix punctuation; do not paraphrase it. "
         @"Do not merge, split, reorder, omit, or add items. Keep each \"i\" exactly as given. "
         @"Silently self-edit each line for grammar and fluency before returning. "
@@ -878,6 +879,8 @@ static NSString *XTExtractJSONObject(NSString *text) {
 }
 
 static NSArray<NSString *> *XTTranslateBatchFormat(NSArray<NSString *> *texts,
+                                                    NSArray<NSNumber *> *speakerIDs,
+                                                    NSArray<NSString *> *genders,
                                                     NSString *context,
                                                     NSString *videoContext,
                                                     NSString *systemPrompt,
@@ -892,6 +895,8 @@ static NSArray<NSString *> *XTTranslateBatchFormat(NSArray<NSString *> *texts,
     NSDictionary *userObject = @{
         @"context": context ?: @"",
         @"video_context": videoContext ?: @"",
+        @"speakers": speakerIDs ?: @[],
+        @"genders": genders ?: @[],
         @"items": items
     };
     NSData *userData = [NSJSONSerialization dataWithJSONObject:userObject options:0 error:nil];
@@ -1027,13 +1032,15 @@ static NSArray<NSString *> *XTTranslateBatchFormat(NSArray<NSString *> *texts,
 }
 
 static NSArray<NSString *> *XTTranslateBatch(NSArray<NSString *> *texts,
+                                              NSArray<NSNumber *> *speakerIDs,
+                                              NSArray<NSString *> *genders,
                                               NSString *context,
                                               NSString *videoContext,
                                               BOOL (^isCancelled)(void),
                                               NSError **error) {
     NSHTTPURLResponse *response = nil;
     NSError *firstError = nil;
-    NSArray *result = XTTranslateBatchFormat(texts, context, videoContext, nil, YES,
+    NSArray *result = XTTranslateBatchFormat(texts, speakerIDs, genders, context, videoContext, nil, YES,
                                              isCancelled, &response, &firstError);
     if (result) return result;
 
@@ -1041,7 +1048,7 @@ static NSArray<NSString *> *XTTranslateBatch(NSArray<NSString *> *texts,
     if (response.statusCode == 400 || response.statusCode == 422 || parseProblem) {
         XTLog(@"json_schema rejected, retrying with json_object: %@", firstError.localizedDescription);
         NSError *secondError = nil;
-        result = XTTranslateBatchFormat(texts, context, videoContext, nil, NO,
+        result = XTTranslateBatchFormat(texts, speakerIDs, genders, context, videoContext, nil, NO,
                                         isCancelled, &response, &secondError);
         if (result) return result;
         if (error) *error = secondError ?: firstError;
@@ -1053,6 +1060,8 @@ static NSArray<NSString *> *XTTranslateBatch(NSArray<NSString *> *texts,
 }
 
 static NSArray<NSString *> *XTTranslateTexts(NSArray<NSString *> *texts,
+                                              NSArray<NSNumber *> *speakerIDs,
+                                              NSArray<NSString *> *genders,
                                               NSString *videoContext,
                                               BOOL (^isCancelled)(void),
                                               void (^progress)(NSInteger, NSInteger),
@@ -1075,8 +1084,15 @@ static NSArray<NSString *> *XTTranslateTexts(NSArray<NSString *> *texts,
         NSUInteger contextEnd = MIN(texts.count, offset + range.length + 2);
         NSString *context = [[texts subarrayWithRange:NSMakeRange(contextStart, contextEnd - contextStart)]
                              componentsJoinedByString:@"\n"];
+        NSArray<NSNumber *> *batchSpeakers = speakerIDs
+            ? [speakerIDs subarrayWithRange:range]
+            : nil;
+        NSArray<NSString *> *batchGenders = genders
+            ? [genders subarrayWithRange:range]
+            : nil;
         NSError *batchError = nil;
-        NSArray *translated = XTTranslateBatch(batch, context, videoContext, isCancelled, &batchError);
+        NSArray *translated = XTTranslateBatch(batch, batchSpeakers, batchGenders,
+                                               context, videoContext, isCancelled, &batchError);
 
         if (isCancelled && isCancelled()) {
             if (error) *error = XTError(@"تم الإلغاء.");
@@ -1123,7 +1139,7 @@ static NSArray<NSString *> *XTRefineBatch(NSArray<NSString *> *texts,
                                           NSError **error) {
     NSHTTPURLResponse *response = nil;
     NSError *firstError = nil;
-    NSArray *result = XTTranslateBatchFormat(texts, context, nil, XTRefineSystemPrompt(YES), YES,
+    NSArray *result = XTTranslateBatchFormat(texts, nil, nil, context, nil, XTRefineSystemPrompt(YES), YES,
                                              isCancelled, &response, &firstError);
     if (result) return result;
 
@@ -1131,7 +1147,7 @@ static NSArray<NSString *> *XTRefineBatch(NSArray<NSString *> *texts,
     if (response.statusCode == 400 || response.statusCode == 422 || parseProblem) {
         XTLog(@"refine schema rejected, retrying with json_object: %@", firstError.localizedDescription);
         NSError *secondError = nil;
-        result = XTTranslateBatchFormat(texts, context, nil, XTRefineSystemPrompt(NO), NO,
+        result = XTTranslateBatchFormat(texts, nil, nil, context, nil, XTRefineSystemPrompt(NO), NO,
                                         isCancelled, &response, &secondError);
         if (result) return result;
         if (error) *error = secondError ?: firstError;
@@ -1299,7 +1315,7 @@ static BOOL __attribute__((unused)) XTAssignSpeakers(NSMutableArray<NSDictionary
     return success;
 }
 
-static void XTAssignSpeakersLocal(NSMutableArray<NSDictionary *> *segments) {
+static void __attribute__((unused)) XTAssignSpeakersLocal(NSMutableArray<NSDictionary *> *segments) {
     if (!segments.count) return;
 
     NSUInteger questions = 0;
@@ -1323,6 +1339,290 @@ static void XTAssignSpeakersLocal(NSMutableArray<NSDictionary *> *segments) {
         updated[@"sp"] = @(dialogue ? speaker : 0);
         segments[i] = updated;
     }
+}
+
+
+static double XTMedian(NSArray<NSNumber *> *values) {
+    if (!values.count) return 0;
+    NSArray<NSNumber *> *sorted = [values sortedArrayUsingSelector:@selector(compare:)];
+    NSUInteger middle = sorted.count / 2;
+    if (sorted.count % 2) return [sorted[middle] doubleValue];
+    return ([sorted[middle - 1] doubleValue] + [sorted[middle] doubleValue]) / 2.0;
+}
+
+// Estimates a stable voice fingerprint (median pitch + zero-crossing rate) from
+// a segment of 16 kHz mono PCM. Silence and unvoiced frames are ignored.
+static NSDictionary *XTVoiceFeature(NSData *pcm, double start, double end) {
+    if (pcm.length < 3200) return nil;
+    const int16_t *samples = (const int16_t *)pcm.bytes;
+    NSUInteger total = pcm.length / sizeof(int16_t);
+    double analysisEnd = MIN(end, start + 4.0);
+    NSUInteger first = (NSUInteger)MAX(0.0, start * XTSampleRate);
+    NSUInteger last = (NSUInteger)MIN((double)total, analysisEnd * XTSampleRate);
+    const NSUInteger frame = 480;   // 30 ms
+    const NSUInteger hop = 480;     // 30 ms
+    const NSUInteger minLag = XTSampleRate / 350;
+    const NSUInteger maxLag = XTSampleRate / 70;
+    if (last <= first + frame + maxLag) return nil;
+
+    NSMutableArray<NSNumber *> *pitches = [NSMutableArray array];
+    NSMutableArray<NSNumber *> *crossings = [NSMutableArray array];
+
+    for (NSUInteger offset = first; offset + frame + maxLag <= last; offset += hop) {
+        double mean = 0;
+        for (NSUInteger i = 0; i < frame; i++) mean += samples[offset + i];
+        mean /= (double)frame;
+
+        double energy = 0;
+        for (NSUInteger i = 0; i < frame; i++) {
+            double value = (double)samples[offset + i] - mean;
+            energy += value * value;
+        }
+        double rms = sqrt(energy / (double)frame) / 32768.0;
+        if (rms < 0.006) continue;
+
+        NSUInteger zeroCrossings = 0;
+        for (NSUInteger i = 1; i < frame; i++) {
+            if ((samples[offset + i - 1] < 0) != (samples[offset + i] < 0)) zeroCrossings++;
+        }
+        double zcr = (double)zeroCrossings / (double)(frame - 1);
+
+        double difference[256] = {0};
+        for (NSUInteger tau = 1; tau <= maxLag; tau++) {
+            double sum = 0;
+            for (NSUInteger i = 0; i < frame; i++) {
+                double diff = (double)samples[offset + i] - (double)samples[offset + i + tau];
+                sum += diff * diff;
+            }
+            difference[tau] = sum;
+        }
+        double cmndf[256] = {0};
+        double running = 0;
+        for (NSUInteger tau = 1; tau <= maxLag; tau++) {
+            running += difference[tau];
+            cmndf[tau] = running > 0 ? difference[tau] * (double)tau / running : 1;
+        }
+        NSUInteger bestLag = 0;
+        for (NSUInteger tau = minLag; tau <= maxLag; tau++) {
+            if (cmndf[tau] < 0.15) {
+                bestLag = tau;
+                break;
+            }
+        }
+        if (bestLag) {
+            while (bestLag + 1 <= maxLag && cmndf[bestLag + 1] < cmndf[bestLag]) bestLag++;
+        } else {
+            double bestValue = 1;
+            for (NSUInteger tau = minLag; tau <= maxLag; tau++) {
+                if (cmndf[tau] < bestValue) {
+                    bestValue = cmndf[tau];
+                    bestLag = tau;
+                }
+            }
+            if (bestValue > 0.30) bestLag = 0;
+        }
+        if (bestLag) {
+            double pitch = (double)XTSampleRate / (double)bestLag;
+            if (pitch >= 70 && pitch <= 350) {
+                [pitches addObject:@(pitch)];
+                [crossings addObject:@(zcr)];
+            }
+        }
+    }
+
+    if (pitches.count < 2) return nil;
+    return @{
+        @"f0": @(XTMedian(pitches)),
+        @"zcr": @(XTMedian(crossings)),
+        @"conf": @(pitches.count)
+    };
+}
+
+// Clusters voice fingerprints globally, so speaker colors never flip on pauses.
+static void XTAssignSpeakersFromVoice(NSMutableArray<NSDictionary *> *segments) {
+    NSUInteger count = segments.count;
+    if (!count) return;
+
+    NSMutableArray<NSNumber *> *validIndices = [NSMutableArray array];
+    NSMutableArray<NSArray<NSNumber *> *> *points = [NSMutableArray array];
+    double meanF0 = 0;
+    double meanZCR = 0;
+    for (NSUInteger i = 0; i < count; i++) {
+        NSDictionary *voice = segments[i][@"voice"];
+        NSNumber *f0 = [voice isKindOfClass:NSDictionary.class] ? voice[@"f0"] : nil;
+        NSNumber *zcr = [voice isKindOfClass:NSDictionary.class] ? voice[@"zcr"] : nil;
+        if (![f0 isKindOfClass:NSNumber.class] || ![zcr isKindOfClass:NSNumber.class]) continue;
+        if (f0.doubleValue < 70 || f0.doubleValue > 350) continue;
+        [validIndices addObject:@(i)];
+        [points addObject:@[@(log(MAX(70.0, f0.doubleValue))), zcr]];
+        meanF0 += log(MAX(70.0, f0.doubleValue));
+        meanZCR += zcr.doubleValue;
+    }
+    NSUInteger validCount = points.count;
+    if (validCount < 4) {
+        for (NSUInteger i = 0; i < count; i++) {
+            NSMutableDictionary *updated = [segments[i] mutableCopy];
+            updated[@"sp"] = @0;
+            segments[i] = updated;
+        }
+        return;
+    }
+
+    meanF0 /= (double)validCount;
+    meanZCR /= (double)validCount;
+    double varianceF0 = 0;
+    double varianceZCR = 0;
+    for (NSArray<NSNumber *> *point in points) {
+        double df = point[0].doubleValue - meanF0;
+        double dz = point[1].doubleValue - meanZCR;
+        varianceF0 += df * df;
+        varianceZCR += dz * dz;
+    }
+    double sdF0 = sqrt(varianceF0 / (double)validCount);
+    double sdZCR = sqrt(varianceZCR / (double)validCount);
+    if (sdF0 < 1e-6) sdF0 = 1;
+    if (sdZCR < 1e-6) sdZCR = 1;
+
+    NSMutableArray<NSArray<NSNumber *> *> *normalized = [NSMutableArray arrayWithCapacity:validCount];
+    for (NSArray<NSNumber *> *point in points) {
+        [normalized addObject:@[
+            @((point[0].doubleValue - meanF0) / sdF0),
+            @((point[1].doubleValue - meanZCR) / sdZCR)
+        ]];
+    }
+
+    NSArray<NSNumber *> *minPoint = normalized.firstObject;
+    NSArray<NSNumber *> *maxPoint = normalized.firstObject;
+    for (NSArray<NSNumber *> *point in normalized) {
+        if (point[0].doubleValue < minPoint[0].doubleValue) minPoint = point;
+        if (point[0].doubleValue > maxPoint[0].doubleValue) maxPoint = point;
+    }
+    double centerA[2] = {minPoint[0].doubleValue, minPoint[1].doubleValue};
+    double centerB[2] = {maxPoint[0].doubleValue, maxPoint[1].doubleValue};
+    NSMutableArray<NSNumber *> *assignment = [NSMutableArray arrayWithCapacity:validCount];
+    for (NSUInteger i = 0; i < validCount; i++) [assignment addObject:@0];
+
+    for (NSInteger iteration = 0; iteration < 12; iteration++) {
+        double sumA[2] = {0, 0};
+        double sumB[2] = {0, 0};
+        NSUInteger countA = 0;
+        NSUInteger countB = 0;
+        for (NSUInteger i = 0; i < validCount; i++) {
+            NSArray<NSNumber *> *point = normalized[i];
+            double dxA = point[0].doubleValue - centerA[0];
+            double dyA = point[1].doubleValue - centerA[1];
+            double dxB = point[0].doubleValue - centerB[0];
+            double dyB = point[1].doubleValue - centerB[1];
+            BOOL a = (dxA * dxA + dyA * dyA) <= (dxB * dxB + dyB * dyB);
+            assignment[i] = @(a ? 0 : 1);
+            if (a) {
+                sumA[0] += point[0].doubleValue;
+                sumA[1] += point[1].doubleValue;
+                countA++;
+            } else {
+                sumB[0] += point[0].doubleValue;
+                sumB[1] += point[1].doubleValue;
+                countB++;
+            }
+        }
+        if (!countA || !countB) break;
+        centerA[0] = sumA[0] / (double)countA;
+        centerA[1] = sumA[1] / (double)countA;
+        centerB[0] = sumB[0] / (double)countB;
+        centerB[1] = sumB[1] / (double)countB;
+    }
+
+    double within = 0;
+    for (NSUInteger i = 0; i < validCount; i++) {
+        NSArray<NSNumber *> *point = normalized[i];
+        double *center = assignment[i].integerValue == 0 ? centerA : centerB;
+        double dx = point[0].doubleValue - center[0];
+        double dy = point[1].doubleValue - center[1];
+        within += dx * dx + dy * dy;
+    }
+    within = sqrt(within / (double)validCount);
+    double between = sqrt(pow(centerA[0] - centerB[0], 2) + pow(centerA[1] - centerB[1], 2));
+
+    NSMutableArray<NSNumber *> *speakers = [NSMutableArray arrayWithCapacity:count];
+    for (NSUInteger i = 0; i < count; i++) [speakers addObject:@(-1)];
+
+    double rawF0A = 0;
+    double rawF0B = 0;
+    NSUInteger rawCountA = 0;
+    NSUInteger rawCountB = 0;
+    for (NSUInteger j = 0; j < validCount; j++) {
+        double value = points[j][0].doubleValue;
+        if (assignment[j].integerValue == 0) {
+            rawF0A += value;
+            rawCountA++;
+        } else {
+            rawF0B += value;
+            rawCountB++;
+        }
+    }
+    double pitchRatio = 1;
+    if (rawCountA && rawCountB) {
+        double meanA = rawF0A / (double)rawCountA;
+        double meanB = rawF0B / (double)rawCountB;
+        pitchRatio = exp(fabs(meanA - meanB));
+    }
+    BOOL twoSpeakers = (pitchRatio >= 1.25 &&
+                        between > 1.8 * within &&
+                        rawCountA >= 2 &&
+                        rawCountB >= 2);
+    NSInteger firstCluster = assignment.firstObject.integerValue;
+    NSString *genderForSpeaker0 = @"unknown";
+    NSString *genderForSpeaker1 = @"unknown";
+    if (twoSpeakers) {
+        double meanA = rawF0A / (double)rawCountA;
+        double meanB = rawF0B / (double)rawCountB;
+        NSString *genderA = exp(meanA) >= 165 ? @"female" : @"male";
+        NSString *genderB = exp(meanB) >= 165 ? @"female" : @"male";
+        if (firstCluster == 0) {
+            genderForSpeaker0 = genderA;
+            genderForSpeaker1 = genderB;
+        } else {
+            genderForSpeaker0 = genderB;
+            genderForSpeaker1 = genderA;
+        }
+    }
+    if (!twoSpeakers) {
+        for (NSUInteger i = 0; i < count; i++) speakers[i] = @0;
+    } else {
+        for (NSUInteger j = 0; j < validCount; j++) {
+            NSInteger cluster = assignment[j].integerValue;
+            NSInteger speaker = (cluster == firstCluster) ? 0 : 1;
+            speakers[validIndices[j].unsignedIntegerValue] = @(speaker);
+        }
+        NSInteger previous = 0;
+        for (NSUInteger i = 0; i < count; i++) {
+            if (speakers[i].integerValue < 0) {
+                speakers[i] = @(previous);
+            } else {
+                previous = speakers[i].integerValue;
+            }
+        }
+        for (NSUInteger i = 1; i + 1 < count; i++) {
+            NSInteger current = speakers[i].integerValue;
+            NSInteger before = speakers[i - 1].integerValue;
+            NSInteger after = speakers[i + 1].integerValue;
+            if (current != before && before == after) {
+                double duration = [segments[i][@"e"] doubleValue] - [segments[i][@"s"] doubleValue];
+                NSInteger confidence = [segments[i][@"voice"][@"conf"] integerValue];
+                if (duration < 0.9 || confidence < 6) speakers[i] = @(before);
+            }
+        }
+    }
+
+    for (NSUInteger i = 0; i < count; i++) {
+        NSMutableDictionary *updated = [segments[i] mutableCopy];
+        NSInteger speaker = speakers[i].integerValue;
+        updated[@"sp"] = speakers[i];
+        updated[@"g"] = speaker == 0 ? genderForSpeaker0 : genderForSpeaker1;
+        segments[i] = updated;
+    }
+    XTLog(@"speaker clusters: valid=%lu two=%d pitch=%.2f between=%.2f within=%.2f",
+          (unsigned long)validCount, twoSpeakers, pitchRatio, between, within);
 }
 
 #pragma mark - Player discovery
@@ -2698,8 +2998,8 @@ static void XTProcessAsset(AVAsset *asset,
 
         NSError *chunkError = nil;
         NSArray<NSDictionary *> *segments = XTTranscribeChunk(chunk.path, chunk.duration, isCancelled, &chunkError);
-        [[NSFileManager defaultManager] removeItemAtPath:chunk.path error:nil];
         if (!segments) {
+            [[NSFileManager defaultManager] removeItemAtPath:chunk.path error:nil];
             if (isCancelled()) {
                 XTFinishFailure(XTError(@"تم الإلغاء."), generation, tempDirectory);
                 return;
@@ -2713,20 +3013,32 @@ static void XTProcessAsset(AVAsset *asset,
             continue;
         }
 
+        NSData *wavData = [NSData dataWithContentsOfFile:chunk.path
+                                                 options:NSDataReadingMappedIfSafe
+                                                   error:nil];
+        NSData *pcm = wavData.length > 44
+            ? [wavData subdataWithRange:NSMakeRange(44, wavData.length - 44)]
+            : nil;
+
         for (NSDictionary *segment in segments) {
-            double start = [segment[@"start"] doubleValue] + chunk.start;
-            double end = [segment[@"end"] doubleValue] + chunk.start;
+            double localStart = [segment[@"start"] doubleValue];
+            double localEnd = [segment[@"end"] doubleValue];
+            double start = localStart + chunk.start;
+            double end = localEnd + chunk.start;
             if (!isfinite(start) || !isfinite(end)) continue;
             if (end <= start) end = start + 0.2;
             start = MAX(0.0, start);
             end = MIN(duration, end);
             if (end <= start) continue;
+            NSDictionary *voice = pcm ? XTVoiceFeature(pcm, localStart, localEnd) : nil;
             [allSegments addObject:@{
                 @"s": @(start),
                 @"e": @(end),
-                @"t": segment[@"text"] ?: @""
+                @"t": segment[@"text"] ?: @"",
+                @"voice": voice ?: @{}
             }];
         }
+        [[NSFileManager defaultManager] removeItemAtPath:chunk.path error:nil];
     }
 
     if (!allSegments.count) {
@@ -2744,7 +3056,7 @@ static void XTProcessAsset(AVAsset *asset,
     }];
 
     if (XTEnableSpeakersValue()) {
-        XTAssignSpeakersLocal(allSegments);
+        XTAssignSpeakersFromVoice(allSegments);
     } else {
         for (NSUInteger i = 0; i < allSegments.count; i++) {
             NSMutableDictionary *updated = [allSegments[i] mutableCopy];
@@ -2768,7 +3080,9 @@ static void XTProcessAsset(AVAsset *asset,
                 mergedSegments[mergedSegments.count - 1] = @{
                     @"s": last[@"s"],
                     @"e": segment[@"e"],
-                    @"t": [lastText stringByAppendingFormat:@" %@", nextText]
+                    @"t": [lastText stringByAppendingFormat:@" %@", nextText],
+                    @"sp": last[@"sp"] ?: @0,
+                    @"g": last[@"g"] ?: @"unknown"
                 };
                 continue;
             }
@@ -2780,14 +3094,20 @@ static void XTProcessAsset(AVAsset *asset,
     allSegments = mergedSegments;
 
     NSMutableArray<NSString *> *texts = [NSMutableArray arrayWithCapacity:allSegments.count];
-    for (NSDictionary *segment in allSegments) [texts addObject:segment[@"t"]];
+    NSMutableArray<NSNumber *> *speakerIDs = [NSMutableArray arrayWithCapacity:allSegments.count];
+    NSMutableArray<NSString *> *genders = [NSMutableArray arrayWithCapacity:allSegments.count];
+    for (NSDictionary *segment in allSegments) {
+        [texts addObject:segment[@"t"] ?: @""];
+        [speakerIDs addObject:segment[@"sp"] ?: @0];
+        [genders addObject:segment[@"g"] ?: @"unknown"];
+    }
 
     XTMain(^{
         if (gGeneration.load() == generation) gState = XTStateTranslating;
     });
     NSInteger translationFailures = 0;
     NSError *translationError = nil;
-    NSArray<NSString *> *translated = XTTranslateTexts(texts, videoContext, isCancelled, ^(NSInteger current, NSInteger total) {
+    NSArray<NSString *> *translated = XTTranslateTexts(texts, speakerIDs, genders, videoContext, isCancelled, ^(NSInteger current, NSInteger total) {
         XTMain(^{
             if (gGeneration.load() == generation) {
                 XTStatus([NSString stringWithFormat:@"ترجمة %ld/%ld", (long)current, (long)total]);
@@ -2958,6 +3278,9 @@ static void XTStartTranslation(void) {
         gItem = item;
         XTEnsureOverlay();
 
+        NSString *videoContext = XTVideoContextText(hit.window ?: gHostWindow);
+        XTLog(@"video context length=%lu", (unsigned long)videoContext.length);
+
         NSString *cacheKey = nil;
         if ([asset isKindOfClass:AVURLAsset.class]) {
             NSURL *url = ((AVURLAsset *)asset).URL;
@@ -2968,9 +3291,10 @@ static void XTStartTranslation(void) {
                 NSString *stableURL = components.URL.absoluteString ?: url.absoluteString;
                 double duration = CMTimeGetSeconds(asset.duration);
                 if (isfinite(duration) && duration > 0) {
-                    cacheKey = XTSHA256([NSString stringWithFormat:@"%@|%.2f|%@|%d",
+                    cacheKey = XTSHA256([NSString stringWithFormat:@"%@|%.2f|%@|%d|%@",
                                          stableURL, duration, XTCacheVersion,
-                                         XTEnableSpeakersValue() ? 1 : 0]);
+                                         XTEnableSpeakersValue() ? 1 : 0,
+                                         XTSHA256(videoContext ?: @"")]);
                 }
             }
         }
@@ -2998,8 +3322,6 @@ static void XTStartTranslation(void) {
         [gSpinner startAnimating];
         XTStatus(@"تجهيز...");
 
-        NSString *videoContext = XTVideoContextText(hit.window ?: gHostWindow);
-        XTLog(@"video context length=%lu", (unsigned long)videoContext.length);
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             XTProcessAsset(asset, item, cacheKey, generation, videoContext);
         });
