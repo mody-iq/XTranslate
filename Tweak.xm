@@ -1803,8 +1803,33 @@ static XTPlayerHit *XTFindPlayer(void) {
 }
 @end
 
-static UIButton *gButton;
+@interface XTIconButton : UIButton
+@end
+
+@implementation XTIconButton
+- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
+    CGFloat horizontal = MAX(0, (44.0 - CGRectGetWidth(self.bounds)) / 2.0);
+    CGFloat vertical = MAX(0, (44.0 - CGRectGetHeight(self.bounds)) / 2.0);
+    return CGRectContainsPoint(CGRectInset(self.bounds, -horizontal, -vertical), point);
+}
+
+- (void)setHighlighted:(BOOL)highlighted {
+    [super setHighlighted:highlighted];
+    [UIView animateWithDuration:0.12
+                          delay:0
+                        options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
+                     animations:^{
+        self.transform = highlighted ? CGAffineTransformMakeScale(0.92, 0.92) : CGAffineTransformIdentity;
+        self.alpha = highlighted ? 0.82 : 1.0;
+    } completion:nil];
+}
+@end
+
+static XTIconButton *gButton;
 static XTPaddedLabel *gLabel;
+static XTPaddedLabel *gStatusLabel;
+static UIImageView *gIconView;
+static UIVisualEffectView *gButtonBlur;
 static UIActivityIndicatorView *gSpinner;
 static UIWindow *gHostWindow;
 static XTPlayerHit *gHit;
@@ -1818,7 +1843,18 @@ static NSInteger gTickCount;
 
 static void XTStatus(NSString *text) {
     XTMain(^{
-        [gButton setTitle:text ?: @"" forState:UIControlStateNormal];
+        NSString *value = text ?: @"";
+        BOOL idle = !value.length || [value isEqualToString:@"ترجم"];
+        gButton.accessibilityLabel = idle
+            ? @"ترجمة الفيديو"
+            : [NSString stringWithFormat:@"ترجمة الفيديو، %@", value];
+        if (!gStatusLabel) return;
+        gStatusLabel.text = value;
+        gStatusLabel.hidden = idle;
+        if (!idle) {
+            [gStatusLabel sizeToFit];
+            gStatusLabel.layer.cornerRadius = CGRectGetHeight(gStatusLabel.bounds) / 2.0;
+        }
     });
 }
 
@@ -2125,16 +2161,37 @@ static void XTCreateOverlayIfNeeded(void) {
     if (gButton) return;
     XTController *controller = [XTController shared];
 
-    gButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    gButton.bounds = CGRectMake(0, 0, 104, 38);
-    gButton.backgroundColor = [UIColor colorWithWhite:0 alpha:0.78];
+    gButton = [XTIconButton buttonWithType:UIButtonTypeCustom];
+    gButton.bounds = CGRectMake(0, 0, 34, 34);
+    gButton.backgroundColor = [UIColor colorWithWhite:0 alpha:0.30];
     gButton.tintColor = UIColor.whiteColor;
-    gButton.layer.cornerRadius = 19;
+    gButton.layer.cornerRadius = 17;
     gButton.clipsToBounds = YES;
-    gButton.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
-    gButton.titleLabel.adjustsFontSizeToFitWidth = YES;
-    gButton.titleLabel.minimumScaleFactor = 0.65;
-    [gButton setTitle:@"ترجم" forState:UIControlStateNormal];
+    gButton.layer.borderWidth = 0.5;
+    gButton.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.18].CGColor;
+    gButton.accessibilityLabel = @"ترجمة الفيديو";
+    gButton.accessibilityHint = @"اضغط لبدء ترجمة الفيديو";
+
+    UIBlurEffect *blur = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark];
+    gButtonBlur = [[UIVisualEffectView alloc] initWithEffect:blur];
+    gButtonBlur.userInteractionEnabled = NO;
+    gButtonBlur.frame = gButton.bounds;
+    gButtonBlur.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [gButton addSubview:gButtonBlur];
+
+    UIImageSymbolConfiguration *symbolConfig =
+        [UIImageSymbolConfiguration configurationWithPointSize:15 weight:UIImageSymbolWeightSemibold];
+    UIImage *icon = [UIImage systemImageNamed:@"character.bubble" withConfiguration:symbolConfig];
+    if (!icon) icon = [UIImage systemImageNamed:@"text.bubble" withConfiguration:symbolConfig];
+    if (!icon) icon = [UIImage systemImageNamed:@"globe" withConfiguration:symbolConfig];
+    gIconView = [[UIImageView alloc] initWithImage:icon];
+    gIconView.tintColor = [UIColor colorWithWhite:1 alpha:0.95];
+    gIconView.contentMode = UIViewContentModeScaleAspectFit;
+    gIconView.frame = CGRectMake(0, 0, 18, 18);
+    gIconView.center = CGPointMake(17, 17);
+    gIconView.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin | UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleBottomMargin;
+    gIconView.userInteractionEnabled = NO;
+    [gButton addSubview:gIconView];
 
     UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:controller
                                                                          action:@selector(onTap)];
@@ -2166,6 +2223,23 @@ static void XTCreateOverlayIfNeeded(void) {
     gSpinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
     gSpinner.color = UIColor.whiteColor;
     gSpinner.hidesWhenStopped = YES;
+    gSpinner.frame = CGRectMake(0, 0, 20, 20);
+    gSpinner.center = CGPointMake(17, 17);
+    gSpinner.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin | UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleBottomMargin;
+    [gButton addSubview:gSpinner];
+
+    gStatusLabel = [XTPaddedLabel new];
+    gStatusLabel.numberOfLines = 1;
+    gStatusLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    gStatusLabel.textAlignment = NSTextAlignmentCenter;
+    gStatusLabel.textColor = [UIColor colorWithWhite:1 alpha:0.94];
+    gStatusLabel.backgroundColor = [UIColor colorWithWhite:0 alpha:0.52];
+    gStatusLabel.font = [UIFont systemFontOfSize:10.5 weight:UIFontWeightSemibold];
+    gStatusLabel.layer.cornerRadius = 9;
+    gStatusLabel.layer.masksToBounds = YES;
+    gStatusLabel.userInteractionEnabled = NO;
+    gStatusLabel.accessibilityElementsHidden = YES;
+    gStatusLabel.hidden = YES;
 }
 
 static void XTEnsureOverlay(void) {
@@ -2185,16 +2259,16 @@ static void XTEnsureOverlay(void) {
         if (gHostWindow != host) {
             [gButton removeFromSuperview];
             [gLabel removeFromSuperview];
-            [gSpinner removeFromSuperview];
+            [gStatusLabel removeFromSuperview];
             gHostWindow = host;
             XTLog(@"overlay host: %@", NSStringFromClass(host.class));
         }
         if (!gButton.superview) [host addSubview:gButton];
         if (!gLabel.superview) [host addSubview:gLabel];
-        if (!gSpinner.superview) [host addSubview:gSpinner];
+        if (!gStatusLabel.superview) [host addSubview:gStatusLabel];
 
         if (gButton.bounds.size.width < 1) {
-            gButton.bounds = CGRectMake(0, 0, 104, 38);
+            gButton.bounds = CGRectMake(0, 0, 34, 34);
         }
 
         CGRect videoRect = hasVideo ? XTVideoRectInWindow(host) : CGRectNull;
@@ -2223,11 +2297,25 @@ static void XTEnsureOverlay(void) {
             }
         }
 
-        CGFloat spinnerX = CGRectGetMaxX(gButton.frame) + 14;
-        if (spinnerX + 10 > host.bounds.size.width - host.safeAreaInsets.right) {
-            spinnerX = CGRectGetMinX(gButton.frame) - 14;
+        gIconView.hidden = gSpinner.isAnimating;
+
+        if (gStatusLabel && !gStatusLabel.hidden) {
+            [gStatusLabel sizeToFit];
+            gStatusLabel.layer.cornerRadius = CGRectGetHeight(gStatusLabel.bounds) / 2.0;
+            CGFloat width = CGRectGetWidth(gStatusLabel.bounds);
+            CGFloat height = CGRectGetHeight(gStatusLabel.bounds);
+            CGFloat gap = 5;
+            CGFloat centerX = gButton.center.x;
+            CGFloat centerY = CGRectGetMaxY(gButton.frame) + gap + height / 2.0;
+            if (centerY + height / 2.0 > host.bounds.size.height - host.safeAreaInsets.bottom - 4) {
+                centerY = CGRectGetMinY(gButton.frame) - gap - height / 2.0;
+            }
+            centerY = MAX(height / 2.0 + 4, MIN(centerY,
+                host.bounds.size.height - height / 2.0 - 4));
+            centerX = MAX(width / 2.0 + 4, MIN(centerX,
+                host.bounds.size.width - width / 2.0 - 4));
+            gStatusLabel.center = CGPointMake(centerX, centerY);
         }
-        gSpinner.center = CGPointMake(spinnerX, CGRectGetMidY(gButton.frame));
 
         UIViewController *presented = host.rootViewController.presentedViewController;
         if (!presented) {
@@ -2240,7 +2328,7 @@ static void XTEnsureOverlay(void) {
                        [presented.presentedViewController isKindOfClass:UIAlertController.class];
         if (!isAlert) {
             [host bringSubviewToFront:gLabel];
-            [host bringSubviewToFront:gSpinner];
+            [host bringSubviewToFront:gStatusLabel];
             [host bringSubviewToFront:gButton];
         }
     });
@@ -3278,7 +3366,7 @@ static NSString *XTVideoContextText(UIWindow *window) {
     NSMutableArray<NSString *> *filtered = [NSMutableArray array];
     NSMutableSet<NSString *> *seen = [NSMutableSet set];
     NSString *subtitle = gLabel.text ?: @"";
-    NSString *buttonTitle = gButton.titleLabel.text ?: @"";
+    NSString *buttonTitle = gStatusLabel.text ?: @"";
 
     for (NSString *text in raw) {
         NSString *trimmed = XTTrim(text);
@@ -3456,7 +3544,6 @@ static void XTCancelWork(void) {
                 gButton.center = XTClampCenter(center, window, gButton.bounds.size);
             }
         }
-        gSpinner.center = CGPointMake(CGRectGetMaxX(gButton.frame) + 14, CGRectGetMidY(gButton.frame));
         [pan setTranslation:CGPointZero inView:container];
     } else if (pan.state == UIGestureRecognizerStateEnded ||
                pan.state == UIGestureRecognizerStateCancelled) {
