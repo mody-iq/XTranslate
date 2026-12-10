@@ -1,12 +1,12 @@
 # XTranslate
 
-Casual Arabic subtitles for videos inside the X (Twitter) app, without leaving the app.
+Clear, simple Modern Standard Arabic subtitles for videos inside the X (Twitter) app, without leaving the app.
 
 ## What it does
 
 - Adds a compact circular glass button with a translate glyph over the video; it appears only when a video is opened (not on the home timeline) and shows a tiny status chip only while it is working.
 - Reads the audio of the video that is currently playing (MP4, HLS, TS or a local file) through AVFoundation.
-- Splits long audio into safe chunks, transcribes each chunk with Groq Whisper, translates the segments into everyday colloquial Arabic (عامية بيضاء) rather than فصحى, and shows them synchronised with playback. The wording stays literal and faithful to what was said.
+- Splits long audio into safe chunks, transcribes each chunk with Groq Whisper, translates the segments into clear, simple Modern Standard Arabic (فصحى بسيطة), and shows them synchronised with playback. The wording stays literal and faithful to what was said, without heavy classical language or dialect.
 - Caches the result per video, so the second run is instant and does not call the API again.
 
 ## Requirements
@@ -39,7 +39,7 @@ Casual Arabic subtitles for videos inside the X (Twitter) app, without leaving t
 - Small up/down swipes in the video pager no longer clear the subtitles: the current video is kept while it is still visible, a different video must stay stable for ~0.9s before it is adopted, and the overlay gets a 1.5s grace period during layout transitions.
 - Audio is split into ~8-minute WAV chunks (about 15 MB each), which stay below Groq's 25 MB free-tier limit.
 - Transcription uses `whisper-large-v3` (fallback `whisper-large-v3-turbo`) with `verbose_json`. The visible post caption is sent as a short Whisper prompt (Latin text only, max 400 characters) to bias names and technical terms.
-- Translation uses `openai/gpt-oss-120b` with a strict JSON schema and per-item indices, so the Arabic text cannot be reordered silently. It falls back to `json_object` if the schema is rejected. The prompt asks for a neutral, widely understood spoken Arabic (عامية بيضاء), not Modern Standard Arabic, and for literal wording without summarizing or embellishing.
+- Translation uses `openai/gpt-oss-120b` with a strict JSON schema and per-item indices, so the Arabic text cannot be reordered silently. It falls back to `json_object` if the schema is rejected. The prompt asks for clear, simple Modern Standard Arabic (فصحى بسيطة) with straightforward modern vocabulary, not colloquial Arabic or heavy classical style, and for literal wording without summarizing or embellishing.
 - Short Whisper segments are merged into sentences before translation, and each translation batch receives four neighboring lines on each side plus the visible post caption as context. Translation runs at low temperature (0.1) for consistency.
 - The translation prompt treats the transcript as potentially misheard: it corrects similar-sounding words (for example `breathe` vs `breed`) from the post context and refuses to translate nonsense literally.
 - Each translation item also carries its speaker id and estimated voice gender, so Arabic pronouns and verb agreement stay consistent in dialogue.
