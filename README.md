@@ -1,12 +1,12 @@
 # XTranslate
 
-Arabic subtitles for videos inside the X (Twitter) app, without leaving the app.
+Casual Arabic subtitles for videos inside the X (Twitter) app, without leaving the app.
 
 ## What it does
 
 - Adds a compact circular glass button with a translate glyph over the video; it appears only when a video is opened (not on the home timeline) and shows a tiny status chip only while it is working.
 - Reads the audio of the video that is currently playing (MP4, HLS, TS or a local file) through AVFoundation.
-- Splits long audio into safe chunks, transcribes each chunk with Groq Whisper, translates the segments to Arabic, and shows them synchronised with playback.
+- Splits long audio into safe chunks, transcribes each chunk with Groq Whisper, translates the segments into everyday colloquial Arabic (عامية بيضاء) rather than فصحى, and shows them synchronised with playback. The wording stays literal and faithful to what was said.
 - Caches the result per video, so the second run is instant and does not call the API again.
 
 ## Requirements
@@ -17,9 +17,9 @@ Arabic subtitles for videos inside the X (Twitter) app, without leaving the app.
 
 ## Usage
 
-1. Open a video in X and let it start playing. When no video is open, the **ترجم** button sits at the top-right of the screen; once a player is detected it moves inside the video image, in the top-right corner.
-2. Tap **ترجم**. The button shows the current stage: `تجهيز`, `بحث عن الصوت`, `استخراج`, `تصدير`, `استماع`, `ترجمة`.
-3. Subtitles appear over the video. Tap again after changing the video.
+1. Open a video in X. The translate button appears only while a video is open, in the top-right corner of the video image; it is hidden on the home timeline.
+2. Tap the translate button. A tiny status chip under it shows the current stage: `تجهيز`, `بحث عن الصوت`, `استخراج`, `تصدير`, `استماع`, `ترجمة`.
+3. Subtitles appear over the video. Open another video and tap the button again to translate it.
 4. **Long-press** the button for the menu:
    - تعيين / تغيير مفتاح Groq
    - اختبار المفتاح
@@ -34,11 +34,11 @@ Arabic subtitles for videos inside the X (Twitter) app, without leaving the app.
 - If X exposes the audio as a separate HLS rendition (`#EXT-X-MEDIA:TYPE=AUDIO`), the tweak resolves the audio playlist and reads that asset instead. This covers the common X case where the video variant has no audio track of its own.
 - If the player exposes an audio track that the asset does not list (common with X HLS), the tweak reads the player's own `AVPlayerItemTrack` directly. It also tries the media playlist itself and each muxed `#EXT-X-STREAM-INF` variant when the source is a master playlist.
 - When the separate audio rendition is fMP4 (`#EXT-X-MAP` + `.m4s`), the tweak downloads its init segment and media segments, concatenates them into a local MP4, and reads that. This avoids AVFoundation refusing to load a remote audio-only HLS playlist.
-- If the stream cannot be read in place (common with HLS), the tweak exports the audio to a local M4A with `AVAssetExportSession`, then reads that local file. The button shows `تصدير` during this step.
-- The button and subtitles use `AVPlayerLayer.videoRect`, so they stay inside the actual video image, not the letterbox bars. The button is always available; it sits at the top-right of the screen until a player is detected, then moves inside the video image.
+- If the stream cannot be read in place (common with HLS), the tweak exports the audio to a local M4A with `AVAssetExportSession`, then reads that local file. The status chip shows `تصدير` during this step.
+- The button and subtitles use `AVPlayerLayer.videoRect`, so they stay inside the actual video image, not the letterbox bars. The button is shown only for an opened/full-screen video and is hidden on the home timeline.
 - Audio is split into ~8-minute WAV chunks (about 15 MB each), which stay below Groq's 25 MB free-tier limit.
 - Transcription uses `whisper-large-v3` (fallback `whisper-large-v3-turbo`) with `verbose_json`.
-- Translation uses `openai/gpt-oss-120b` with a strict JSON schema and per-item indices, so the Arabic text cannot be reordered silently. It falls back to `json_object` if the schema is rejected.
+- Translation uses `openai/gpt-oss-120b` with a strict JSON schema and per-item indices, so the Arabic text cannot be reordered silently. It falls back to `json_object` if the schema is rejected. The prompt asks for a neutral, widely understood spoken Arabic (عامية بيضاء), not Modern Standard Arabic, and for literal wording without summarizing or embellishing.
 - Short Whisper segments are merged into sentences before translation, and each translation batch receives neighboring lines plus the visible post caption as context.
 - The translation prompt treats the transcript as potentially misheard: it corrects similar-sounding words (for example `breathe` vs `breed`) from the post context and refuses to translate nonsense literally.
 - Each translation item also carries its speaker id and estimated voice gender, so Arabic pronouns and verb agreement stay consistent in dialogue.
@@ -70,9 +70,9 @@ GitHub Actions also builds the `.deb` on every push.
 ## Troubleshooting
 
 - **"لم أجد فيديو يعمل الآن"**: start playback first; the tweak looks for a visible `AVPlayerLayer` with a ready item.
-- **The button is not visible**: it should always be visible at the top-right of the screen. If it is not, the tweak may not be loaded (respring and force-close X) or no window was available; check the `[XTranslate]` log for `overlay starting` / `overlay host`.
+- **The button is not visible**: it appears only when a video is opened/full-screen, not on the home timeline. If it is missing on an opened video, the tweak may not be loaded (respring and force-close X), the video may not be detected as full-screen, or no window was available; check the `[XTranslate]` log for `overlay starting` / `overlay host` / `selected player ... full=... ratio=...`.
 - **"لم أجد مساراً صوتياً لهذا الفيديو"**: the video may be silent, DRM-protected, or its HLS audio rendition could not be loaded. Check the log for `resolved audio playlist` / `no separate audio rendition`.
 - **"البث المباشر ... غير مدعوم"**: use a recorded video, not a live stream.
 - **"مفتاح Groq غير صالح"**: open the long-press menu → تعيين المفتاح, paste a fresh key, then اختبار المفتاح.
-- **No subtitles but the button returns to ترجم**: check the alert text; the video may have no speech, DRM, or an unsupported audio track.
+- **No subtitles but the button returns to its idle icon**: check the alert text; the video may have no speech, DRM, or an unsupported audio track.
 - **Rate limit**: wait and tap again; the request is retried automatically, then the original text is kept for the affected batch.

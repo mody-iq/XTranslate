@@ -27,7 +27,7 @@ static NSString *const XTButtonCenterDefaults = @"XTButtonCenter";
 static NSString *const XTButtonRelativeDefaults = @"XTButtonRelative";
 static NSString *const XTSubtitleDelayDefaults = @"XTSubtitleDelay";
 static NSString *const XTEnableSpeakersDefaults = @"XTEnableSpeakers";
-static NSString *const XTCacheVersion = @"7";
+static NSString *const XTCacheVersion = @"8";
 
 static const NSTimeInterval XTChunkSeconds = 480.0;      // 8 minutes -> ~15 MB WAV
 static const NSUInteger XTSampleRate = 16000;
@@ -850,18 +850,21 @@ static NSArray<NSDictionary *> *XTTranscribeChunk(NSString *wavPath,
 static NSString *XTTranslationSystemPrompt(BOOL useSchema) {
     NSString *base =
         @"You are a professional Arabic subtitle translator and editor. "
-        @"Translate every \"t\" value into natural, idiomatic Modern Standard Arabic suitable for on-screen subtitles. "
-        @"Translate meaning and intent, not word for word. Use the surrounding items and the \"context\" field for continuity, pronouns, names, and tone. "
-        @"The transcript may contain speech-recognition errors. If a literal translation is nonsensical or conflicts with \"video_context\", infer the intended meaning from the context and translate it naturally; never translate nonsense literally. "
+        @"Translate every \"t\" value into casual, everyday spoken Arabic: a neutral, widely understood Arabic colloquial (عامية بيضاء), NOT Modern Standard Arabic (فصحى). "
+        @"اكتب الترجمة بالعامية العربية وليس بالفصحى، وترجم الكلام حرفيًا دون تلخيص أو إضافة، وبأسلوب كلام الناس الطبيعي وليس أسلوب الأخبار أو الكتب. "
+        @"Write the way real Arabic speakers talk to a friend: simple, direct, and informal. Avoid classical/formal vocabulary, case endings, and constructions such as \"ينبغي\", \"حيث\", \"لذا\", \"إذ\", \"إنّ\", \"قد\", \"سوف\", and \"ليس\"; use common spoken equivalents instead. "
+        @"Do not force a heavy Egyptian, Levantine, Gulf, or Maghrebi accent; choose words and particles that most Arabic speakers understand, and follow the dialect implied by the speaker when it is clear. "
+        @"Be literal and faithful to the source: keep the same meaning, details, names, numbers, and tone. Do not summarize, soften, explain, embellish, or add anything. Prefer a direct word-for-word rendering when it still sounds natural; only change word order or grammar enough to make the spoken Arabic natural. "
+        @"The transcript may contain speech-recognition errors. If a literal translation is nonsensical or conflicts with \"video_context\", infer the intended meaning from the context and translate that meaning; otherwise stay literal and do not invent details. "
         @"Pay special attention to similar-sounding words that change the meaning (for example, \"breed\" vs \"breathe\") and use the context to choose the intended one. "
-        @"Keep each translation concise (at most two short lines), clear, and easy to read; avoid literal calques, filler, and explanations. "
+        @"Keep each translation concise (at most two short lines), clear, and easy to read; do not add filler or explanations. "
         @"Use consistent terminology. Keep names, numbers, and formatting. "
         @"The \"context\" field is only for understanding; do not translate it. "
         @"The \"video_context\" field is the post caption or visible on-screen text; use it only to resolve ambiguous or misheard lines, and do not translate it. "
         @"The \"speakers\" array is parallel to \"items\" and gives each item's speaker id; \"genders\" is parallel and gives that item's estimated voice gender. Use them only for pronouns, verb agreement, and tone, and never translate or mention them. "
-        @"If a source line is already Arabic, keep it in Arabic and only fix punctuation; do not paraphrase it. "
+        @"If a source line is already Arabic, keep its meaning and original dialect/register and only fix punctuation; do not paraphrase it. "
         @"Do not merge, split, reorder, omit, or add items. Keep each \"i\" exactly as given. "
-        @"Silently self-edit each line for grammar and fluency before returning. "
+        @"Silently self-edit each line so it sounds like natural spoken Arabic, not a formal news broadcast. "
         @"Return only valid JSON.";
     if (useSchema) return [base stringByAppendingString:@" The response must match the provided JSON schema."];
     return [base stringByAppendingString:@" Return JSON exactly like {\"items\":[{\"i\":0,\"t\":\"...\"}]}. The context is only for understanding; do not translate it."];
@@ -1172,10 +1175,11 @@ static NSArray<NSString *> *XTTranslateTexts(NSArray<NSString *> *texts,
 static NSString *XTRefineSystemPrompt(BOOL useSchema) {
     NSString *base =
         @"You are a senior Arabic subtitle editor. The \"t\" values are Arabic subtitle lines. "
-        @"Improve each line for natural, clear Modern Standard Arabic, correct grammar, and easy on-screen reading. "
+        @"Improve each line so it sounds like casual, everyday spoken Arabic (neutral colloquial, عامية بيضاء), not Modern Standard Arabic (فصحى). "
+        @"Keep the meaning literal and unchanged: do not add, omit, soften, explain, embellish, merge, split, reorder, or change facts. "
+        @"Use common spoken vocabulary and natural word order; avoid classical/formal words and case endings. "
         @"Use the \"context\" field (the original transcript) to preserve meaning, names, and tone. "
-        @"Do not add, omit, merge, split, reorder, or change facts. Keep each \"i\" exactly as given. "
-        @"If a line is already good, keep it unchanged. Return only valid JSON.";
+        @"Keep each \"i\" exactly as given. If a line is already good, keep it unchanged. Return only valid JSON.";
     if (useSchema) return [base stringByAppendingString:@" The response must match the provided JSON schema."];
     return [base stringByAppendingString:@" Return JSON exactly like {\"items\":[{\"i\":0,\"t\":\"...\"}]}. The context is only for understanding; do not translate it."];
 }
