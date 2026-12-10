@@ -27,7 +27,7 @@ static NSString *const XTButtonCenterDefaults = @"XTButtonCenter";
 static NSString *const XTButtonRelativeDefaults = @"XTButtonRelative";
 static NSString *const XTSubtitleDelayDefaults = @"XTSubtitleDelay";
 static NSString *const XTEnableSpeakersDefaults = @"XTEnableSpeakers";
-static NSString *const XTCacheVersion = @"8";
+static NSString *const XTCacheVersion = @"9";
 
 static const NSTimeInterval XTChunkSeconds = 480.0;      // 8 minutes -> ~15 MB WAV
 static const NSUInteger XTSampleRate = 16000;
@@ -92,6 +92,35 @@ static BOOL XTContainsLatin(NSString *text) {
         if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) return YES;
     }
     return NO;
+}
+
+static NSUInteger XTCountArabicLetters(NSString *text) {
+    if (![text isKindOfClass:NSString.class]) return 0;
+    NSUInteger count = 0;
+    for (NSUInteger i = 0; i < text.length; i++) {
+        unichar c = [text characterAtIndex:i];
+        if (c >= 0x0600 && c <= 0x06FF) count++;
+    }
+    return count;
+}
+
+static NSUInteger XTCountLatinLetters(NSString *text) {
+    if (![text isKindOfClass:NSString.class]) return 0;
+    NSUInteger count = 0;
+    for (NSUInteger i = 0; i < text.length; i++) {
+        unichar c = [text characterAtIndex:i];
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) count++;
+    }
+    return count;
+}
+
+static BOOL XTNeedsArabicRetry(NSString *source, NSString *dest) {
+    if (![source isKindOfClass:NSString.class]) return NO;
+    if (XTContainsArabic(source) || !XTContainsLatin(source)) return NO;
+    if (![dest isKindOfClass:NSString.class] || !dest.length) return YES;
+    if ([dest isEqualToString:source]) return YES;
+    if (!XTContainsArabic(dest)) return YES;
+    return XTCountLatinLetters(dest) >= 3 && XTCountArabicLetters(dest) < 2;
 }
 
 static UIColor *XTSpeakerColor(NSInteger speaker) {
@@ -716,9 +745,20 @@ static BOOL XTValidateKey(NSString *key, NSError **error) {
 
 #pragma mark - Transcription
 
+static NSString *XTWhisperPrompt(NSString *context) {
+    if (![context isKindOfClass:NSString.class]) return @"";
+    NSString *clean = [context stringByReplacingOccurrencesOfString:@"\r" withString:@" "];
+    clean = [clean stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+    clean = XTTrim(clean);
+    if (!XTContainsLatin(clean)) return @"";
+    if (clean.length > 400) clean = [clean substringToIndex:400];
+    return clean;
+}
+
 static NSString *XTBuildMultipart(NSString *wavPath,
                                   NSString *boundary,
                                   NSString *model,
+                                  NSString *prompt,
                                   NSError **error) {
     NSString *outPath = [XTTempDirectory() stringByAppendingPathComponent:
                          [NSString stringWithFormat:@"xt-upload-%@.bin", NSUUID.UUID.UUIDString]];
@@ -730,6 +770,9 @@ static NSString *XTBuildMultipart(NSString *wavPath,
     add([NSString stringWithFormat:@"--%@\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n%@\r\n", boundary, model]);
     add([NSString stringWithFormat:@"--%@\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\nverbose_json\r\n", boundary]);
     add([NSString stringWithFormat:@"--%@\r\nContent-Disposition: form-data; name=\"temperature\"\r\n\r\n0\r\n", boundary]);
+    if (prompt.length) {
+        add([NSString stringWithFormat:@"--%@\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\n%@\r\n", boundary, prompt]);
+    }
     add([NSString stringWithFormat:@"--%@\r\nContent-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\nContent-Type: audio/wav\r\n\r\n", boundary]);
     NSString *tail = [NSString stringWithFormat:@"\r\n--%@--\r\n", boundary];
 
@@ -763,6 +806,7 @@ static NSString *XTBuildMultipart(NSString *wavPath,
 
 static NSArray<NSDictionary *> *XTTranscribeChunk(NSString *wavPath,
                                                    NSTimeInterval fallbackDuration,
+                                                   NSString *prompt,
                                                    BOOL (^isCancelled)(void),
                                                    NSError **error) {
     NSArray<NSString *> *models = @[@"whisper-large-v3", @"whisper-large-v3-turbo"];
@@ -775,7 +819,7 @@ static NSArray<NSDictionary *> *XTTranscribeChunk(NSString *wavPath,
         }
         NSString *boundary = [NSString stringWithFormat:@"----XTranslate%@", NSUUID.UUID.UUIDString];
         NSError *buildError = nil;
-        NSString *bodyPath = XTBuildMultipart(wavPath, boundary, model, &buildError);
+        NSString *bodyPath = XTBuildMultipart(wavPath, boundary, model, XTWhisperPrompt(prompt), &buildError);
         if (!bodyPath) {
             if (error) *error = buildError;
             return nil;
@@ -948,7 +992,7 @@ static NSArray<NSString *> *XTTranslateBatchFormat(NSArray<NSString *> *texts,
 
     NSDictionary *payload = @{
         @"model": @"openai/gpt-oss-120b",
-        @"temperature": @0.2,
+        @"temperature": @0.1,
         @"max_completion_tokens": @8192,
         @"response_format": responseFormat,
         @"messages": @[
@@ -1017,12 +1061,14 @@ static NSArray<NSString *> *XTTranslateBatchFormat(NSArray<NSString *> *texts,
             if (value >= 0 && value < (NSInteger)texts.count) map[@(value)] = text;
         }
         if (map.count != texts.count) {
-            if (error) *error = XTError([NSString stringWithFormat:@"رد الترجمة ناقص (%lu/%lu).",
-                                         (unsigned long)map.count, (unsigned long)texts.count]);
-            return nil;
+            XTLog(@"translation response incomplete (%lu/%lu); retrying missing lines",
+                  (unsigned long)map.count, (unsigned long)texts.count);
         }
         NSMutableArray<NSString *> *out = [NSMutableArray arrayWithCapacity:texts.count];
-        for (NSUInteger i = 0; i < texts.count; i++) [out addObject:map[@(i)]];
+        for (NSUInteger i = 0; i < texts.count; i++) {
+            NSString *text = map[@(i)];
+            [out addObject:text.length ? text : (texts[i] ?: @"")];
+        }
         return out;
     }
 
@@ -1030,18 +1076,14 @@ static NSArray<NSString *> *XTTranslateBatchFormat(NSArray<NSString *> *texts,
     NSArray *legacy = ((NSDictionary *)parsed)[@"t"];
     if ([legacy isKindOfClass:NSArray.class]) {
         if (legacy.count < texts.count) {
-            if (error) *error = XTError([NSString stringWithFormat:@"رد الترجمة ناقص (%lu/%lu).",
-                                         (unsigned long)legacy.count, (unsigned long)texts.count]);
-            return nil;
+            XTLog(@"legacy translation response incomplete (%lu/%lu); retrying missing lines",
+                  (unsigned long)legacy.count, (unsigned long)texts.count);
         }
         NSMutableArray<NSString *> *out = [NSMutableArray arrayWithCapacity:texts.count];
         for (NSUInteger i = 0; i < texts.count; i++) {
-            id text = legacy[i];
-            if (![text isKindOfClass:NSString.class] || ![(NSString *)text length]) {
-                if (error) *error = XTError(@"رد الترجمة يحتوي سطراً فارغاً.");
-                return nil;
-            }
-            [out addObject:text];
+            id text = i < legacy.count ? legacy[i] : nil;
+            [out addObject:[text isKindOfClass:NSString.class] && [(NSString *)text length]
+                ? text : (texts[i] ?: @"")];
         }
         return out;
     }
@@ -1099,8 +1141,8 @@ static NSArray<NSString *> *XTTranslateTexts(NSArray<NSString *> *texts,
         }
         NSRange range = NSMakeRange(offset, MIN(XTTranslateBatchSize, texts.count - offset));
         NSArray *batch = [texts subarrayWithRange:range];
-        NSUInteger contextStart = offset > 2 ? offset - 2 : 0;
-        NSUInteger contextEnd = MIN(texts.count, offset + range.length + 2);
+        NSUInteger contextStart = offset > 4 ? offset - 4 : 0;
+        NSUInteger contextEnd = MIN(texts.count, offset + range.length + 4);
         NSString *context = [[texts subarrayWithRange:NSMakeRange(contextStart, contextEnd - contextStart)]
                              componentsJoinedByString:@"\n"];
         NSArray<NSNumber *> *batchSpeakers = (speakerIDs.count >= NSMaxRange(range))
@@ -1124,12 +1166,7 @@ static NSArray<NSString *> *XTTranslateTexts(NSArray<NSString *> *texts,
             for (NSUInteger j = 0; j < batch.count; j++) {
                 NSString *source = batch[j];
                 NSString *dest = translated[j];
-                BOOL sentence = [source rangeOfCharacterFromSet:
-                                 NSCharacterSet.whitespaceCharacterSet].location != NSNotFound;
-                BOOL needsRetry = (sentence && source.length >= 8 &&
-                                   !XTContainsArabic(source) && XTContainsLatin(source) &&
-                                   (!XTContainsArabic(dest) || [dest isEqualToString:source]));
-                if (needsRetry && !(isCancelled && isCancelled())) {
+                if (XTNeedsArabicRetry(source, dest) && !(isCancelled && isCancelled())) {
                     NSArray *oneSpeakers = batchSpeakers ? @[batchSpeakers[j]] : nil;
                     NSArray *oneGenders = batchGenders ? @[batchGenders[j]] : nil;
                     NSError *oneError = nil;
@@ -1137,15 +1174,12 @@ static NSArray<NSString *> *XTTranslateTexts(NSArray<NSString *> *texts,
                                                     context, videoContext, isCancelled, &oneError);
                     if (one.count == 1) {
                         NSString *fixed = one.firstObject;
-                        if ([fixed isKindOfClass:NSString.class] && fixed.length &&
-                            (XTContainsArabic(fixed) || !XTContainsLatin(source))) {
+                        if ([fixed isKindOfClass:NSString.class] && fixed.length) {
                             dest = fixed;
                         }
                     }
                 }
-                if (sentence && source.length >= 8 &&
-                    !XTContainsArabic(source) && XTContainsLatin(source) &&
-                    (!XTContainsArabic(dest) || [dest isEqualToString:source])) {
+                if (XTNeedsArabicRetry(source, dest)) {
                     failed++;
                     XTLog(@"untranslated line after retry: %@", source);
                 }
@@ -1153,15 +1187,61 @@ static NSArray<NSString *> *XTTranslateTexts(NSArray<NSString *> *texts,
             }
             [out addObjectsFromArray:checked];
         } else {
-            [out addObjectsFromArray:batch];
-            failed += (NSInteger)batch.count;
             NSString *reason = batchError.localizedDescription ?: @"";
             if ([reason containsString:@"مفتاح Groq"]) {
                 if (error) *error = batchError;
                 if (failures) *failures = failed;
                 return nil;
             }
-            XTLog(@"translation batch failed: %@", reason);
+            BOOL transient = [reason containsString:@"HTTP 429"] ||
+                             [reason containsString:@"HTTP 5"] ||
+                             [reason containsString:@"تم الإلغاء"];
+            if (transient) {
+                [out addObjectsFromArray:batch];
+                failed += (NSInteger)batch.count;
+                XTLog(@"translation batch failed (transient): %@", reason);
+            } else {
+                XTLog(@"translation batch failed, recovering line by line: %@", reason);
+                NSMutableArray<NSString *> *recovered = [NSMutableArray arrayWithCapacity:batch.count];
+                for (NSUInteger j = 0; j < batch.count; j++) {
+                    if (isCancelled && isCancelled()) {
+                        if (error) *error = XTError(@"تم الإلغاء.");
+                        if (failures) *failures = failed;
+                        return nil;
+                    }
+                    NSString *source = batch[j];
+                    NSArray *oneSpeakers = batchSpeakers ? @[batchSpeakers[j]] : nil;
+                    NSArray *oneGenders = batchGenders ? @[batchGenders[j]] : nil;
+                    NSError *oneError = nil;
+                    NSArray *one = XTTranslateBatch(@[source], oneSpeakers, oneGenders,
+                                                    context, videoContext, isCancelled, &oneError);
+                    NSString *oneReason = oneError.localizedDescription ?: @"";
+                    if ([oneReason containsString:@"مفتاح Groq"]) {
+                        if (error) *error = oneError;
+                        if (failures) *failures = failed;
+                        return nil;
+                    }
+                    if ([oneReason containsString:@"HTTP 429"] || [oneReason containsString:@"HTTP 5"]) {
+                        for (NSUInteger k = j; k < batch.count; k++) {
+                            [recovered addObject:batch[k]];
+                            failed++;
+                        }
+                        XTLog(@"line recovery stopped (transient): %@", oneReason);
+                        break;
+                    }
+                    NSString *dest = source;
+                    if (one.count == 1 && [one.firstObject isKindOfClass:NSString.class] &&
+                        [one.firstObject length]) {
+                        dest = one.firstObject;
+                    }
+                    if (XTNeedsArabicRetry(source, dest)) {
+                        failed++;
+                        XTLog(@"untranslated line after batch fallback: %@", source);
+                    }
+                    [recovered addObject:dest ?: source];
+                }
+                [out addObjectsFromArray:recovered];
+            }
         }
 
         batchIndex++;
@@ -1734,6 +1814,17 @@ static BOOL XTLayerVisible(CALayer *layer, UIWindow *window) {
     return rect.size.width > 1 && rect.size.height > 1 && CGRectIntersectsRect(rect, window.bounds);
 }
 
+static BOOL XTHitVisible(XTPlayerHit *hit) {
+    return hit && hit.window && XTLayerVisible(hit.layer, hit.window);
+}
+
+static BOOL XTSameVideo(XTPlayerHit *a, XTPlayerHit *b) {
+    if (!a || !b) return NO;
+    AVPlayerItem *itemA = a.player.currentItem;
+    AVPlayerItem *itemB = b.player.currentItem;
+    return a.player == b.player && itemA && itemA == itemB;
+}
+
 static BOOL XTLayerInsideView(CALayer *layer, UIView *view) {
     if (!layer || !view) return NO;
     for (CALayer *current = layer; current; current = current.superlayer) {
@@ -1851,6 +1942,10 @@ static NSArray<NSDictionary *> *gSubs;
 static XTState gState = XTStateIdle;
 static BOOL gDragging;
 static NSInteger gTickCount;
+static XTPlayerHit *gCandidateHit;
+static CFAbsoluteTime gCandidateSince;
+static CFAbsoluteTime gOverlayGraceUntil;
+static BOOL gOverlayWasVisible;
 
 #pragma mark - Status and alerts
 
@@ -1863,8 +1958,9 @@ static void XTStatus(NSString *text) {
             : [NSString stringWithFormat:@"ترجمة الفيديو، %@", value];
         if (!gStatusLabel) return;
         gStatusLabel.text = value;
-        BOOL visible = gHit != nil && gHit.fullScreen;
-        gStatusLabel.hidden = idle || !visible;
+        BOOL activeVideo = gHit && gHit.fullScreen && XTHitVisible(gHit);
+        BOOL grace = gOverlayWasVisible && gOverlayGraceUntil > CFAbsoluteTimeGetCurrent();
+        gStatusLabel.hidden = idle || !(activeVideo || grace);
         if (!gStatusLabel.hidden) {
             [gStatusLabel sizeToFit];
             gStatusLabel.layer.cornerRadius = CGRectGetHeight(gStatusLabel.bounds) / 2.0;
@@ -2269,7 +2365,19 @@ static void XTEnsureOverlay(void) {
         if (!host) return;
 
         BOOL hasVideo = gHit != nil;
-        BOOL showOverlay = hasVideo && gHit.fullScreen;
+        BOOL videoActive = hasVideo && gHit.fullScreen && XTHitVisible(gHit);
+        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+        if (videoActive) {
+            gOverlayWasVisible = YES;
+            gOverlayGraceUntil = 0;
+        } else if (gOverlayWasVisible && gOverlayGraceUntil <= 0) {
+            gOverlayGraceUntil = now + 1.5;
+        }
+        BOOL showOverlay = videoActive || (gOverlayWasVisible && gOverlayGraceUntil > now);
+        if (!showOverlay) {
+            gOverlayWasVisible = NO;
+            gOverlayGraceUntil = 0;
+        }
         gButton.hidden = !showOverlay;
         if (!showOverlay) {
             gStatusLabel.hidden = YES;
@@ -3168,7 +3276,7 @@ static void XTProcessAsset(AVAsset *asset,
         });
 
         NSError *chunkError = nil;
-        NSArray<NSDictionary *> *segments = XTTranscribeChunk(chunk.path, chunk.duration, isCancelled, &chunkError);
+        NSArray<NSDictionary *> *segments = XTTranscribeChunk(chunk.path, chunk.duration, videoContext, isCancelled, &chunkError);
         if (!segments) {
             [[NSFileManager defaultManager] removeItemAtPath:chunk.path error:nil];
             if (isCancelled()) {
@@ -3246,8 +3354,8 @@ static void XTProcessAsset(AVAsset *asset,
             NSString *nextText = segment[@"t"] ?: @"";
             NSInteger lastSpeaker = [last[@"sp"] integerValue];
             NSInteger nextSpeaker = [segment[@"sp"] integerValue];
-            if (lastSpeaker == nextSpeaker && gap <= 0.35 && combined <= 6.0 &&
-                lastText.length + nextText.length <= 150) {
+            if (lastSpeaker == nextSpeaker && gap <= 0.5 && combined <= 8.0 &&
+                lastText.length + nextText.length <= 160) {
                 mergedSegments[mergedSegments.count - 1] = @{
                     @"s": last[@"s"],
                     @"e": segment[@"e"],
@@ -3619,17 +3727,49 @@ static void XTCancelWork(void) {
     gTickCount++;
     if (gTickCount % 5 == 0) {
         XTPlayerHit *hit = XTFindPlayer();
+        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+        BOOL currentVisible = gHit && XTHitVisible(gHit);
+        BOOL currentFull = currentVisible && gHit.fullScreen;
+        if (!currentFull && gOverlayWasVisible && gOverlayGraceUntil <= 0) {
+            gOverlayGraceUntil = now + 1.5;
+        }
+        BOOL keepDuringGrace = gOverlayWasVisible && gOverlayGraceUntil > now && gSubs.count > 0;
+
         if (hit) {
             AVPlayerItem *currentItem = hit.player.currentItem;
-            if (!hit.fullScreen) {
-                gSubs = nil;
-                gLabel.hidden = YES;
-            }
-            if (!gHit || gHit.player != hit.player || gItem != currentItem) {
+            BOOL hitVisible = XTHitVisible(hit);
+            if (gHit && XTSameVideo(gHit, hit)) {
+                // Keep the current video through small swipes and transient re-layouts.
+                gHit = hit;
+                gCandidateHit = nil;
+                gCandidateSince = 0;
+            } else if (currentFull) {
+                if (hit.fullScreen && hitVisible) {
+                    if (gCandidateHit && XTSameVideo(gCandidateHit, hit)) {
+                        if (now - gCandidateSince >= 0.9) {
+                            gHit = hit;
+                            gItem = currentItem;
+                            gSubs = nil;
+                            gLabel.hidden = YES;
+                            gCandidateHit = nil;
+                            gCandidateSince = 0;
+                            XTLog(@"switched video after settling");
+                        }
+                    } else {
+                        gCandidateHit = hit;
+                        gCandidateSince = now;
+                    }
+                } else {
+                    gCandidateHit = nil;
+                    gCandidateSince = 0;
+                }
+            } else if (hit.fullScreen && hitVisible) {
                 gHit = hit;
                 gItem = currentItem;
                 gSubs = nil;
                 gLabel.hidden = YES;
+                gCandidateHit = nil;
+                gCandidateSince = 0;
                 AVAsset *asset = currentItem.asset;
                 XTLog(@"selected player layer=%@ window=%@ level=%.0f rate=%.2f presented=%d full=%d ratio=%.2f itemStatus=%ld asset=%@ url=%@ audioTracks=%lu protected=%d",
                       NSStringFromClass(hit.layer.class),
@@ -3644,14 +3784,24 @@ static void XTCancelWork(void) {
                       [asset isKindOfClass:AVURLAsset.class] ? ((AVURLAsset *)asset).URL : nil,
                       (unsigned long)[asset tracksWithMediaType:AVMediaTypeAudio].count,
                       asset.hasProtectedContent);
-            } else {
+            } else if (!keepDuringGrace) {
                 gHit = hit;
+                gItem = currentItem;
+                gSubs = nil;
+                gLabel.hidden = YES;
+                gCandidateHit = nil;
+                gCandidateSince = 0;
             }
         } else {
-            if (gHit) XTLog(@"no visible player; hiding overlay");
-            gHit = nil;
-            gItem = nil;
-            gLabel.hidden = YES;
+            gCandidateHit = nil;
+            gCandidateSince = 0;
+            if (!currentFull && !keepDuringGrace) {
+                if (gHit) XTLog(@"no visible player; clearing overlay");
+                gHit = nil;
+                gItem = nil;
+                gSubs = nil;
+                gLabel.hidden = YES;
+            }
         }
     }
     if (gTickCount % 2 == 0) XTEnsureOverlay();
